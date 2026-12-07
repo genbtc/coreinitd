@@ -23,6 +23,7 @@ coreinitd_src = files(
   'src/coreinitd/config.c',
   'src/coreinitd/socket_activation.c',
   'src/coreinitd/service_manager.c',
+  'src/coreinitd/spawn_env.c',
   'src/coreinitd/timerd.c',
   'src/helpers/parse_sec-to-int.c'
 )
@@ -70,12 +71,20 @@ test('config-parsing', config_parsing_test,
 service_manager_safety_test = executable('test-service-manager-safety',
   'tests/test-service-manager-safety.c',
   'src/coreinitd/service_manager.c',
+  'src/coreinitd/spawn_env.c',
   'src/coreinitd/config.c',
   'src/helpers/parse_sec-to-int.c',
   dependencies: libsd,
   include_directories: include_directories('src/coreinitd'))
 
 test('service-manager-safety', service_manager_safety_test)
+
+spawn_env_test = executable('test-spawn-env',
+  'tests/test-spawn-env.c',
+  'src/coreinitd/spawn_env.c',
+  include_directories: include_directories('src/coreinitd'))
+
+test('spawn-env', spawn_env_test)
 
 test('unix-socket-activation',
   find_program('tests/test-unix-socket-activation.sh'),
@@ -107,6 +116,13 @@ test('service-supervision',
 
 test('cli-drop-in',
   find_program('tests/test-cli-drop-in.sh'),
+  env: {'COREINITD_BIN': coreinitd.full_path()},
+  workdir: meson.project_source_root(),
+  timeout: 10,
+  depends: coreinitd)
+
+test('service-environment',
+  find_program('tests/test-service-environment.sh'),
   env: {'COREINITD_BIN': coreinitd.full_path()},
   workdir: meson.project_source_root(),
   timeout: 10,

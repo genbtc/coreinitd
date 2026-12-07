@@ -11,6 +11,7 @@
 #include <systemd/sd-event.h>
 #include "config.h"
 #include "event_loop.h"
+#include "spawn_env.h"
 
 int parse_sec_to_int(const char *str, int *out);
 
@@ -207,6 +208,15 @@ static int spawn_service(ServiceEntry *entry) {
         return -1;
     }
 
+    char command[UNIT_VALUE_LEN * 4];
+    if (expand_specifiers(entry->unit->exec_start, command, sizeof(command), entry->unit->name) != 0) {
+        fprintf(stderr, "[service_manager] Cannot expand specifiers in ExecStart for %s\n",
+                unit_name_or_unknown(entry->unit));
+        entry->state = SERVICE_FAILED;
+        entry->pid = -1;
+        return -1;
+    }
+
     pid_t pid = fork();
     if (pid == 0) {
         if (bounded_strlen(entry->unit->exec_start, sizeof(entry->unit->exec_start), NULL) != 0) {
@@ -214,7 +224,8 @@ static int spawn_service(ServiceEntry *entry) {
                     unit_name_or_unknown(entry->unit));
             _exit(127);
         }
-        execl("/bin/sh", "sh", "-c", entry->unit->exec_start, NULL);
+        apply_unit_environment(entry->unit);
+        execl("/bin/sh", "sh", "-c", command, NULL);
         perror("exec failed");
         _exit(127);
     }
