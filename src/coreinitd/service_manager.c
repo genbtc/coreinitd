@@ -12,6 +12,7 @@
 #include "config.h"
 #include "event_loop.h"
 #include "spawn_env.h"
+#include "exec_hooks.h"
 
 int parse_sec_to_int(const char *str, int *out);
 
@@ -243,6 +244,8 @@ static int spawn_service(ServiceEntry *entry) {
 
     fprintf(stderr, "[service_manager] Started %s (PID %d, start #%d)\n",
             unit_name_or_unknown(entry->unit), pid, entry->restart_count);
+
+    exec_run_start_post(entry->unit);
     return 0;
 }
 

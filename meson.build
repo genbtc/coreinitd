@@ -24,6 +24,7 @@ coreinitd_src = files(
   'src/coreinitd/socket_activation.c',
   'src/coreinitd/service_manager.c',
   'src/coreinitd/spawn_env.c',
+  'src/coreinitd/exec_hooks.c',
   'src/coreinitd/timerd.c',
   'src/helpers/parse_sec-to-int.c'
 )
@@ -72,6 +73,7 @@ service_manager_safety_test = executable('test-service-manager-safety',
   'tests/test-service-manager-safety.c',
   'src/coreinitd/service_manager.c',
   'src/coreinitd/spawn_env.c',
+  'src/coreinitd/exec_hooks.c',
   'src/coreinitd/config.c',
   'src/helpers/parse_sec-to-int.c',
   dependencies: libsd,
@@ -126,4 +128,19 @@ test('service-environment',
   env: {'COREINITD_BIN': coreinitd.full_path()},
   workdir: meson.project_source_root(),
   timeout: 10,
+  depends: coreinitd)
+
+exec_hooks_test = executable('test-exec-hooks',
+  'tests/test-exec-hooks.c',
+  'src/coreinitd/exec_hooks.c',
+  'src/coreinitd/spawn_env.c',
+  include_directories: include_directories('src/coreinitd'))
+
+test('exec-hooks', exec_hooks_test)
+
+test('set-environment',
+  find_program('tests/test-set-environment.sh'),
+  env: {'COREINITD_BIN': coreinitd.full_path()},
+  workdir: meson.project_source_root(),
+  timeout: 15,
   depends: coreinitd)
