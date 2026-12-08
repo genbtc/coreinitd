@@ -1,0 +1,220 @@
+#include "spawn_env.h"
+#include <ctype.h>
+#include <pwd.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/types.h>
+#include <unistd.h>
+
+static const char *base_name(const char *name) {
+    const char *slash = strrchr(name, '/');
+    return slash ? slash + 1 : name;
+}
+
+static int append(char *out, size_t out_len, size_t *pos, const char *s, size_t n) {
+    if (*pos + n >= out_len)
+        return -1;
+
+    memcpy(out + *pos, s, n);
+    *pos += n;
+    out[*pos] = '\0';
+    return 0;
+}
+
+static const char *home_dir(void) {
+    const char *home = getenv("HOME");
+    if (home && home[0])
+        return home;
+
+    struct passwd *pw = getpwuid(getuid());
+    if (pw && pw->pw_dir && pw->pw_dir[0])
+        return pw->pw_dir;
+
+    return NULL;
+}
+
+static const char *runtime_dir(char *buf, size_t len) {
+    const char *dir = getenv("XDG_RUNTIME_DIR");
+    if (dir && dir[0])
+        return dir;
+
+    if (getuid() == 0)
+        return "/run";
+
+    snprintf(buf, len, "/run/user/%u", (unsigned)getuid());
+    return buf;
+}
+
+int expand_specifiers(const char *in, char *out, size_t out_len, const char *unit_name) {
+    if (!in || !out || out_len == 0)
+        return -1;
+
+    out[0] = '\0';
+
+    size_t pos = 0;
+    char tmp[64];
+    const char *name = unit_name ? base_name(unit_name) : "";
+
+    for (const char *p = in; *p; p++) {
+        if (*p != '%' || p[1] == '\0') {
+            if (append(out, out_len, &pos, p, 1) != 0)
+                return -1;
+            continue;
+        }
+
+        p++;
+
+        const char *rep = NULL;
+        size_t rep_len = 0;
+
+        switch (*p) {
+        case '%':
+            rep = "%";
+            break;
+        case 'h':
+            rep = home_dir();
+            break;
+        case 't':
+            rep = runtime_dir(tmp, sizeof(tmp));
+            break;
+        case 'n':
+            rep = name;
+            break;
+        case 'p': {
+            const char *dot = strrchr(name, '.');
+            rep = name;
+            rep_len = dot ? (size_t)(dot - name) : strlen(name);
+            break;
+        }
+        case 'U':
+            snprintf(tmp, sizeof(tmp), "%u", (unsigned)getuid());
+            rep = tmp;
+            break;
+        case 'u': {
+            struct passwd *pw = getpwuid(getuid());
+            rep = pw ? pw->pw_name : NULL;
+            break;
+        }
+        default: {
+            /* Unknown specifier: keep it as written. */
+            char raw[2] = { '%', *p };
+            if (append(out, out_len, &pos, raw, sizeof(raw)) != 0)
+                return -1;
+            continue;
+        }
+        }
+
+        if (!rep) {
+            fprintf(stderr, "[spawn_env] Cannot resolve specifier %%%c\n", *p);
+            return -1;
+        }
+
+        if (rep_len == 0 && *p != 'p')
+            rep_len = strlen(rep);
+
+        if (append(out, out_len, &pos, rep, rep_len) != 0)
+            return -1;
+    }
+
+    return 0;
+}
+
+static int valid_env_name(const char *name, size_t len) {
+    if (len == 0 || !(isalpha((unsigned char)name[0]) || name[0] == '_'))
+        return 0;
+
+    for (size_t i = 1; i < len; i++) {
+        if (!(isalnum((unsigned char)name[i]) || name[i] == '_'))
+            return 0;
+    }
+
+    return 1;
+}
+
+int apply_unit_environment(const Unit *unit) {
+    if (!unit)
+        return -1;
+
+    int rc = 0;
+    size_t count = unit->environment.count;
+    if (count > UNIT_LIST_MAX)
+        count = UNIT_LIST_MAX;
+
+    for (size_t i = 0; i < count; i++) {
+        const char *s = unit->environment.values[i];
+
+        if (!memchr(s, '\0', UNIT_VALUE_LEN)) {
+            fprintf(stderr, "[spawn_env] Ignoring unterminated Environment= entry %zu\n", i);
+            rc = -1;
+            continue;
+        }
+
+        while (*s) {
+            while (isspace((unsigned char)*s))
+                s++;
+            if (!*s)
+                break;
+
+            char token[UNIT_VALUE_LEN];
+            size_t t = 0;
+            int overflow = 0;
+            char quote = 0;
+
+            for (; *s; s++) {
+                if (quote) {
+                    if (*s == quote) {
+                        quote = 0;
+                        continue;
+                    }
+                    if (*s == '\\' && (s[1] == quote || s[1] == '\\'))
+                        s++;
+                } else {
+                    if (*s == '"' || *s == '\'') {
+                        quote = *s;
+                        continue;
+                    }
+                    if (isspace((unsigned char)*s))
+                        break;
+                }
+
+                if (t + 1 >= sizeof(token)) {
+                    overflow = 1;
+                    continue;
+                }
+                token[t++] = *s;
+            }
+            token[t] = '\0';
+
+            if (quote || overflow) {
+                fprintf(stderr, "[spawn_env] Skipping Environment= assignment (%s)\n",
+                        quote ? "unterminated quote" : "too long");
+                rc = -1;
+                continue;
+            }
+
+            char *eq = strchr(token, '=');
+            if (!eq || !valid_env_name(token, (size_t)(eq - token))) {
+                fprintf(stderr, "[spawn_env] Skipping invalid Environment= assignment '%s'\n", token);
+                rc = -1;
+                continue;
+            }
+
+            *eq = '\0';
+
+            char value[UNIT_VALUE_LEN * 2];
+            if (expand_specifiers(eq + 1, value, sizeof(value), unit->name) != 0) {
+                fprintf(stderr, "[spawn_env] Cannot expand value of %s\n", token);
+                rc = -1;
+                continue;
+            }
+
+            if (setenv(token, value, 1) != 0) {
+                perror("[spawn_env] setenv");
+                rc = -1;
+            }
+        }
+    }
+
+    return rc;
+}
