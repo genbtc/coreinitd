@@ -67,7 +67,7 @@ typedef struct {
     char system_call_architectures[64];
 
     // For Socket units
-    char listen_stream[64];	// Unix path, TCP port, etc.
+    char listen_stream[128];	// Unix path, TCP port, etc. (specifiers expanded at bind time)
     int accept;		// For Accept=yes|no
     int accept_set;
     char directory_mode[16];

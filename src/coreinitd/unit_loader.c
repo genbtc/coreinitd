@@ -140,6 +140,8 @@ static void parse_socket_verb(Unit *out, const char *key, const char *val) {
     }
     else if (strcasecmp(key, "DirectoryMode") == 0)
         copy_value(out->directory_mode, sizeof(out->directory_mode), val);
+    else if (strcasecmp(key, "ExecStartPost") == 0)
+        append_value(&out->exec_start_post, val);
     else if (strcasecmp(key, "FileDescriptorName") == 0)
         copy_value(out->file_descriptor_name, sizeof(out->file_descriptor_name), val);
     else if (strcasecmp(key, "ListenStream") == 0)

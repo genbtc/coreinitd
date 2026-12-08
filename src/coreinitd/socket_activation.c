@@ -11,11 +11,14 @@
 #include <string.h>
 #include <errno.h>
 #include <stddef.h>
+#include <sys/stat.h>
 #include <systemd/sd-event.h>
 #include "unit_loader.h"
 #include "service_manager.h"
 #include "socket_activation.h"
 #include "config.h"
+#include "spawn_env.h"
+#include "exec_hooks.h"
 
 static SocketActivation sockets[COREINITD_MAX_SOCKETS_CAPACITY];
 static size_t socket_count = 0;
@@ -65,6 +68,60 @@ static int make_socket_nonblocking(int fd) {
 
 static int is_unix_path(const char *listen_stream) {
     return listen_stream && listen_stream[0] == '/';
+}
+
+/* Expand %t, %h, ... in ListenStream= before it is used as a path or address. */
+static int expand_listen_stream(Unit *u) {
+    if (!strchr(u->listen_stream, '%'))
+        return 0;
+
+    char expanded[sizeof(u->listen_stream)];
+    if (expand_specifiers(u->listen_stream, expanded, sizeof(expanded), u->name) != 0) {
+        fprintf(stderr, "[socket_activation] Cannot expand specifiers in ListenStream of %s\n", u->name);
+        return -1;
+    }
+
+    snprintf(u->listen_stream, sizeof(u->listen_stream), "%s", expanded);
+    return 0;
+}
+
+/* Create missing parent directories of a UNIX socket path; the last one gets DirectoryMode=. */
+static int ensure_parent_dir(const Unit *u) {
+    char dir[sizeof(u->listen_stream)];
+    snprintf(dir, sizeof(dir), "%s", u->listen_stream);
+
+    char *slash = strrchr(dir, '/');
+    if (!slash || slash == dir)
+        return 0;
+    *slash = '\0';
+
+    mode_t mode = 0755;
+    if (u->directory_mode[0]) {
+        char *end = NULL;
+        long parsed = strtol(u->directory_mode, &end, 8);
+        if (end && *end == '\0' && parsed >= 0 && parsed <= 0777)
+            mode = (mode_t)parsed;
+    }
+
+    for (char *p = dir + 1; *p; p++) {
+        if (*p != '/')
+            continue;
+        *p = '\0';
+        if (mkdir(dir, 0755) < 0 && errno != EEXIST) {
+            fprintf(stderr, "[socket_activation] mkdir(%s) failed for %s: %s\n",
+                    dir, u->name, strerror(errno));
+            return -1;
+        }
+        *p = '/';
+    }
+
+    if (mkdir(dir, mode) < 0 && errno != EEXIST) {
+        fprintf(stderr, "[socket_activation] mkdir(%s) failed for %s: %s\n",
+                dir, u->name, strerror(errno));
+        return -1;
+    }
+
+    return 0;
 }
 
 static int validate_unix_socket_path(Unit *u) {
@@ -299,6 +356,12 @@ int socket_activation_start(sd_event *event, Unit *units, size_t unit_count) {
             continue;
         }
 
+        if (expand_listen_stream(u) < 0)
+            continue;
+
+        if (is_unix_path(u->listen_stream) && ensure_parent_dir(u) < 0)
+            continue;
+
         SocketActivationKind kind = is_unix_path(u->listen_stream)
             ? SOCKET_KIND_UNIX_STREAM
             : SOCKET_KIND_INET_STREAM;
@@ -346,6 +409,9 @@ int socket_activation_start(sd_event *event, Unit *units, size_t unit_count) {
                 kind == SOCKET_KIND_UNIX_STREAM ? "UNIX" : "IPv4",
                 u->listen_stream, u->name, fd);
         socket_count++;
+
+        /* The socket is listening: now run ExecStartPost= (e.g. set-environment). */
+        exec_run_start_post(u);
     }
 
     fprintf(stderr, "[socket_activation] Initialized %zu socket listener(s)\n", socket_count);

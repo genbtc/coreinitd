@@ -15,9 +15,13 @@
 - Basic service supervision is available: child exits are tracked, `Restart=always|on-failure|on-success`, `RestartSec=`, `SuccessExitStatus=`, `RestartForceExitStatus=`, and `StartLimitBurst=` are honored for simple daemon supervision.
 - Socket activation is centralized in `src/coreinitd/socket_activation.c` and currently handles UNIX stream sockets plus IPv4 `host:port` stream sockets.
 - Timers are registered on the daemon event loop and can trigger matching services.
+- `Environment=` is applied to started services, and `%t`, `%h`, `%n`, `%p`, `%u`, `%U`, `%%` specifiers are expanded in `ExecStart=`, `Environment=` values, `ExecStartPost=` and `ListenStream=`. Missing parent directories of a UNIX socket are created with `DirectoryMode=`.
+- `ExecStartPost=` runs for services and sockets (leading `-` ignores failure). `systemctl [--user] set-environment|unset-environment|import-environment` is handled inside the daemon: the variables are set in the manager's own environment, so every process it starts afterwards inherits them. This is how `coreinitd` can run as a per-user manager (not PID 1) and still support units such as `gpg-agent-ssh.socket`.
 
 ### Unfinished / planned work
 
+- The manager environment cannot reach the process that started `coreinitd` (a login shell or display manager), and external `systemctl --user set-environment` calls have no control socket to talk to yet.
+- Other `ExecStartPre=`/`ExecStop=`/`ExecReload=` handling and `Type=notify|dbus` readiness are not implemented; a failing `ExecStartPost=` is logged but does not fail the unit.
 - Socket activation still accepts and closes client sockets; full `LISTEN_FDS`/`LISTEN_PID` descriptor passing into activated services is not implemented yet.
 - `Accept=yes` per-connection services are parsed but not implemented.
 - Dependency ordering (`After=`, `Requires=`, `PartOf=`) is parsed but not enforced.
