@@ -418,6 +418,14 @@ int socket_activation_start(sd_event *event, Unit *units, size_t unit_count) {
     return 0;
 }
 
+int socket_activation_is_listening(const Unit *unit) {
+    for (size_t i = 0; i < socket_count; i++) {
+        if (sockets[i].unit == unit && sockets[i].fd >= 0)
+            return 1;
+    }
+    return 0;
+}
+
 void socket_activation_stop(void) {
     fprintf(stderr, "[socket_activation] Stopping %zu socket listener(s)\n", socket_count);
 

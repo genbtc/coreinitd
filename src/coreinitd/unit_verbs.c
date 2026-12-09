@@ -1,0 +1,274 @@
+#include "unit_verbs.h"
+
+#include <stdio.h>
+#include <string.h>
+#include <strings.h>
+
+static int verbose_enabled = 0;
+
+void coreinitd_set_verbose(int on) { verbose_enabled = on ? 1 : 0; }
+int coreinitd_verbose(void) { return verbose_enabled; }
+
+typedef struct {
+    UnitSection section;
+    const char *key;
+    VerbStatus status;
+    const char *note;   /* limits for IMPLEMENTED, the TODO for the others */
+} VerbInfo;
+
+#define SEC_UNIT    UNIT_SECTION_UNIT
+#define SEC_SERVICE UNIT_SECTION_SERVICE
+#define SEC_SOCKET  UNIT_SECTION_SOCKET
+#define SEC_TIMER   UNIT_SECTION_TIMER
+#define SEC_INSTALL UNIT_SECTION_INSTALL
+
+#define IMPL(sec, key, note)  { sec, key, VERB_IMPLEMENTED, note }
+#define PARSED(sec, key, note) { sec, key, VERB_PARSED_ONLY, note }
+#define TODO(sec, key, note)  { sec, key, VERB_UNIMPLEMENTED, note }
+
+/*
+ * Keep this list honest: IMPLEMENTED means the runtime really acts on the
+ * value. Entries are grouped by section; within a group the order is
+ * implemented, parsed-only, then not-yet-parsed.
+ */
+static const VerbInfo verbs[] = {
+    /* ---- [Unit] ---- */
+    IMPL(SEC_UNIT, "Description", "informational"),
+    IMPL(SEC_UNIT, "Documentation", "informational"),
+    IMPL(SEC_UNIT, "StartLimitBurst", "lifetime cap on starts; no interval window yet"),
+    PARSED(SEC_UNIT, "After", "ordering is not enforced; units start in file order (TODO: dependency graph)"),
+    PARSED(SEC_UNIT, "Requires", "not enforced (TODO: start/stop propagation with the dependency graph)"),
+    PARSED(SEC_UNIT, "PartOf", "not enforced (TODO: propagate stop/restart)"),
+    PARSED(SEC_UNIT, "StartLimitIntervalSec", "the burst limit has no time window yet (TODO: interval-based start limiting)"),
+    TODO(SEC_UNIT, "Wants", "TODO: weak dependencies with the dependency graph"),
+    TODO(SEC_UNIT, "Before", "TODO: ordering with the dependency graph"),
+    TODO(SEC_UNIT, "BindsTo", "TODO: stop this unit when the bound unit stops"),
+    TODO(SEC_UNIT, "Requisite", "TODO: fail if the other unit is not already active"),
+    TODO(SEC_UNIT, "Conflicts", "TODO: stop conflicting units on start"),
+    TODO(SEC_UNIT, "OnFailure", "TODO: start these units when this one fails"),
+    TODO(SEC_UNIT, "DefaultDependencies", "TODO: implicit ordering; coreinitd adds none"),
+    TODO(SEC_UNIT, "StopWhenUnneeded", NULL),
+    TODO(SEC_UNIT, "RefuseManualStart", NULL),
+    TODO(SEC_UNIT, "JobTimeoutSec", NULL),
+    TODO(SEC_UNIT, "StartLimitAction", NULL),
+    TODO(SEC_UNIT, "Condition*", "TODO: Condition*= checks are not evaluated, the unit always starts"),
+    TODO(SEC_UNIT, "Assert*", "TODO: Assert*= checks are not evaluated, the unit always starts"),
+
+    /* ---- [Service] ---- */
+    IMPL(SEC_SERVICE, "ExecStart", "run via /bin/sh -c with specifiers expanded; the - @ + ! prefixes are not handled"),
+    IMPL(SEC_SERVICE, "ExecStartPost", "prefix '-' honored; a failure is logged but does not fail the unit"),
+    IMPL(SEC_SERVICE, "Environment", "quoted values and several assignments per line work"),
+    IMPL(SEC_SERVICE, "Restart", NULL),
+    IMPL(SEC_SERVICE, "RestartSec", NULL),
+    IMPL(SEC_SERVICE, "RestartForceExitStatus", NULL),
+    IMPL(SEC_SERVICE, "SuccessExitStatus", NULL),
+    IMPL(SEC_SERVICE, "TimeoutStopSec", "used by `stop`/`restart` before SIGKILL; whole-daemon shutdown uses a fixed 1s"),
+    IMPL(SEC_SERVICE, "KillMode", "only `process` is recognised; anything else signals the whole process group (no cgroups yet)"),
+    IMPL(SEC_SERVICE, "Socket", "coreinitd-specific link to the activating .socket unit"),
+    PARSED(SEC_SERVICE, "Type", "every service is treated as Type=simple (TODO: forking, oneshot, notify, dbus)"),
+    PARSED(SEC_SERVICE, "BusName", "TODO: Type=dbus readiness"),
+    PARSED(SEC_SERVICE, "ExecReload", "no reload command support yet"),
+    PARSED(SEC_SERVICE, "NotifyAccess", "TODO: sd_notify readiness for Type=notify"),
+    PARSED(SEC_SERVICE, "Slice", "TODO: cgroups"),
+    PARSED(SEC_SERVICE, "AmbientCapabilities", "TODO: sandboxing"),
+    PARSED(SEC_SERVICE, "MemoryDenyWriteExecute", "TODO: sandboxing"),
+    PARSED(SEC_SERVICE, "NoNewPrivileges", "TODO: sandboxing"),
+    PARSED(SEC_SERVICE, "SystemCallArchitectures", "TODO: seccomp"),
+    PARSED(SEC_SERVICE, "Sandbox", "coreinitd-specific; only the sandbox_launch helper uses sandboxing so far"),
+    TODO(SEC_SERVICE, "User", "TODO: run the service as another user (needed for system services)"),
+    TODO(SEC_SERVICE, "Group", "TODO: run the service as another group"),
+    TODO(SEC_SERVICE, "SupplementaryGroups", NULL),
+    TODO(SEC_SERVICE, "WorkingDirectory", "TODO: chdir before exec"),
+    TODO(SEC_SERVICE, "RootDirectory", NULL),
+    TODO(SEC_SERVICE, "ExecStartPre", "TODO: run before ExecStart"),
+    TODO(SEC_SERVICE, "ExecStop", "TODO: run on stop instead of just SIGTERM"),
+    TODO(SEC_SERVICE, "ExecStopPost", NULL),
+    TODO(SEC_SERVICE, "EnvironmentFile", "TODO: load KEY=VALUE files into the service environment"),
+    TODO(SEC_SERVICE, "PIDFile", "TODO: needed for Type=forking"),
+    TODO(SEC_SERVICE, "RemainAfterExit", "TODO: needed for Type=oneshot"),
+    TODO(SEC_SERVICE, "TimeoutStartSec", NULL),
+    TODO(SEC_SERVICE, "TimeoutSec", NULL),
+    TODO(SEC_SERVICE, "StandardInput", NULL),
+    TODO(SEC_SERVICE, "StandardOutput", "TODO: output goes to coreinitd's own stdout/stderr"),
+    TODO(SEC_SERVICE, "StandardError", "TODO: output goes to coreinitd's own stdout/stderr"),
+    TODO(SEC_SERVICE, "SyslogIdentifier", "TODO: needs a logging backend"),
+    TODO(SEC_SERVICE, "Nice", NULL),
+    TODO(SEC_SERVICE, "UMask", NULL),
+    TODO(SEC_SERVICE, "LimitNOFILE", "TODO: setrlimit before exec"),
+    TODO(SEC_SERVICE, "LimitCORE", NULL),
+    TODO(SEC_SERVICE, "LimitNPROC", NULL),
+    TODO(SEC_SERVICE, "CapabilityBoundingSet", "TODO: sandboxing"),
+    TODO(SEC_SERVICE, "PrivateTmp", "TODO: sandboxing"),
+    TODO(SEC_SERVICE, "PrivateDevices", "TODO: sandboxing"),
+    TODO(SEC_SERVICE, "PrivateNetwork", "TODO: sandboxing"),
+    TODO(SEC_SERVICE, "ProtectSystem", "TODO: sandboxing"),
+    TODO(SEC_SERVICE, "ProtectHome", "TODO: sandboxing"),
+    TODO(SEC_SERVICE, "ReadWritePaths", "TODO: sandboxing"),
+    TODO(SEC_SERVICE, "ReadOnlyPaths", "TODO: sandboxing"),
+    TODO(SEC_SERVICE, "RuntimeDirectory", "TODO: create $XDG_RUNTIME_DIR / /run subdirectory for the service"),
+    TODO(SEC_SERVICE, "StateDirectory", NULL),
+    TODO(SEC_SERVICE, "CacheDirectory", NULL),
+    TODO(SEC_SERVICE, "LogsDirectory", NULL),
+    TODO(SEC_SERVICE, "ConfigurationDirectory", NULL),
+    TODO(SEC_SERVICE, "WatchdogSec", NULL),
+    TODO(SEC_SERVICE, "RestartPreventExitStatus", NULL),
+    TODO(SEC_SERVICE, "MemoryMax", "TODO: cgroups"),
+    TODO(SEC_SERVICE, "CPUQuota", "TODO: cgroups"),
+    TODO(SEC_SERVICE, "OOMScoreAdjust", NULL),
+    TODO(SEC_SERVICE, "SendSIGKILL", NULL),
+    TODO(SEC_SERVICE, "ExecCondition", NULL),
+
+    /* ---- [Socket] ---- */
+    IMPL(SEC_SOCKET, "ListenStream", "UNIX paths and IPv4 host:port only; specifiers are expanded"),
+    IMPL(SEC_SOCKET, "Service", "names the service to activate"),
+    IMPL(SEC_SOCKET, "DirectoryMode", "applied to missing parent directories of a UNIX socket"),
+    IMPL(SEC_SOCKET, "ExecStartPost", "runs once the socket is listening"),
+    PARSED(SEC_SOCKET, "Accept", "Accept=yes (one service instance per connection) is not implemented"),
+    PARSED(SEC_SOCKET, "FileDescriptorName", "TODO: LISTEN_FDNAMES with descriptor passing"),
+    PARSED(SEC_SOCKET, "SocketMode", "not applied to the socket file (TODO: chmod after bind)"),
+    TODO(SEC_SOCKET, "ListenDatagram", "TODO: datagram sockets"),
+    TODO(SEC_SOCKET, "ListenSequentialPacket", NULL),
+    TODO(SEC_SOCKET, "ListenFIFO", NULL),
+    TODO(SEC_SOCKET, "ListenNetlink", NULL),
+    TODO(SEC_SOCKET, "Backlog", NULL),
+    TODO(SEC_SOCKET, "MaxConnections", NULL),
+    TODO(SEC_SOCKET, "MaxConnectionsPerSource", NULL),
+    TODO(SEC_SOCKET, "KeepAlive", NULL),
+    TODO(SEC_SOCKET, "NoDelay", NULL),
+    TODO(SEC_SOCKET, "ReusePort", NULL),
+    TODO(SEC_SOCKET, "BindIPv6Only", "TODO: IPv6 sockets"),
+    TODO(SEC_SOCKET, "FreeBind", NULL),
+    TODO(SEC_SOCKET, "Transparent", NULL),
+    TODO(SEC_SOCKET, "PassCredentials", NULL),
+    TODO(SEC_SOCKET, "SocketUser", NULL),
+    TODO(SEC_SOCKET, "SocketGroup", NULL),
+    TODO(SEC_SOCKET, "RemoveOnStop", NULL),
+    TODO(SEC_SOCKET, "Symlinks", NULL),
+    TODO(SEC_SOCKET, "ExecStartPre", NULL),
+    TODO(SEC_SOCKET, "ExecStopPost", NULL),
+
+    /* ---- [Timer] ---- */
+    IMPL(SEC_TIMER, "OnBootSec", NULL),
+    IMPL(SEC_TIMER, "OnUnitActiveSec", NULL),
+    IMPL(SEC_TIMER, "Unit", "names the service to trigger"),
+    TODO(SEC_TIMER, "OnCalendar", "TODO: calendar expressions"),
+    TODO(SEC_TIMER, "OnActiveSec", NULL),
+    TODO(SEC_TIMER, "OnStartupSec", NULL),
+    TODO(SEC_TIMER, "OnUnitInactiveSec", NULL),
+    TODO(SEC_TIMER, "Persistent", NULL),
+    TODO(SEC_TIMER, "AccuracySec", NULL),
+    TODO(SEC_TIMER, "RandomizedDelaySec", NULL),
+    TODO(SEC_TIMER, "WakeSystem", NULL),
+    TODO(SEC_TIMER, "RemainAfterElapse", NULL),
+
+    /* ---- [Install] ---- */
+    PARSED(SEC_INSTALL, "WantedBy", "there is no enable/disable or target support (TODO)"),
+    TODO(SEC_INSTALL, "RequiredBy", NULL),
+    TODO(SEC_INSTALL, "Alias", NULL),
+    TODO(SEC_INSTALL, "Also", NULL),
+    TODO(SEC_INSTALL, "DefaultInstance", NULL),
+};
+
+#define VERB_COUNT (sizeof(verbs) / sizeof(verbs[0]))
+
+const char *unit_section_name(UnitSection section) {
+    switch (section) {
+        case UNIT_SECTION_UNIT:    return "Unit";
+        case UNIT_SECTION_SERVICE: return "Service";
+        case UNIT_SECTION_SOCKET:  return "Socket";
+        case UNIT_SECTION_INSTALL: return "Install";
+        case UNIT_SECTION_TIMER:   return "Timer";
+        case UNIT_SECTION_NONE:
+        case UNIT_SECTION_UNKNOWN:
+        default:                   return "?";
+    }
+}
+
+/* Table keys ending in '*' match any key with that prefix (Condition*, Assert*). */
+static int key_matches(const char *pattern, const char *key) {
+    size_t len = strlen(pattern);
+    if (len > 0 && pattern[len - 1] == '*')
+        return strncasecmp(pattern, key, len - 1) == 0;
+    return strcasecmp(pattern, key) == 0;
+}
+
+static const VerbInfo *lookup(UnitSection section, const char *key) {
+    for (size_t i = 0; i < VERB_COUNT; i++) {
+        if (verbs[i].section == section && key_matches(verbs[i].key, key))
+            return &verbs[i];
+    }
+    return NULL;
+}
+
+static const VerbInfo *lookup_any_section(const char *key) {
+    for (size_t i = 0; i < VERB_COUNT; i++) {
+        if (key_matches(verbs[i].key, key))
+            return &verbs[i];
+    }
+    return NULL;
+}
+
+VerbClass unit_verb_classify(UnitSection section, const char *key, char *msg, size_t msg_len) {
+    if (msg && msg_len > 0)
+        msg[0] = '\0';
+    if (!key || !msg || msg_len == 0)
+        return VERB_CLASS_OK;
+
+    /* systemd ignores vendor extension keys on purpose. */
+    if (strncasecmp(key, "X-", 2) == 0)
+        return VERB_CLASS_OK;
+
+    if (section == UNIT_SECTION_NONE || section == UNIT_SECTION_UNKNOWN) {
+        snprintf(msg, msg_len,
+                 "appears outside a known [Section]; systemd would ignore it "
+                 "(coreinitd accepts it only for simple fixture files)");
+        return VERB_CLASS_NO_SECTION;
+    }
+
+    const VerbInfo *info = lookup(section, key);
+    if (info) {
+        switch (info->status) {
+            case VERB_IMPLEMENTED:
+                return VERB_CLASS_OK;
+            case VERB_PARSED_ONLY:
+                snprintf(msg, msg_len, "is parsed but has no effect yet: %s",
+                         info->note ? info->note : "no runtime support yet");
+                return VERB_CLASS_PARSED_ONLY;
+            case VERB_UNIMPLEMENTED:
+                snprintf(msg, msg_len, "is not implemented yet%s%s",
+                         info->note ? ". " : "", info->note ? info->note : "");
+                return VERB_CLASS_UNIMPLEMENTED;
+        }
+    }
+
+    const VerbInfo *other = lookup_any_section(key);
+    if (other) {
+        snprintf(msg, msg_len, "belongs in [%s], not [%s]; coreinitd ignores it here",
+                 unit_section_name(other->section), unit_section_name(section));
+        return VERB_CLASS_WRONG_SECTION;
+    }
+
+    snprintf(msg, msg_len, "is not a key coreinitd recognises (typo, or a systemd verb not listed yet)");
+    return VERB_CLASS_UNKNOWN;
+}
+
+static const char *status_name(VerbStatus status) {
+    switch (status) {
+        case VERB_IMPLEMENTED:   return "implemented";
+        case VERB_PARSED_ONLY:   return "parsed-only";
+        case VERB_UNIMPLEMENTED: return "unimplemented";
+    }
+    return "?";
+}
+
+void unit_verbs_print_table(FILE *out) {
+    if (!out)
+        out = stdout;
+
+    fprintf(out, "SECTION\tVERB\tSTATUS\tNOTE\n");
+    for (size_t i = 0; i < VERB_COUNT; i++) {
+        fprintf(out, "%s\t%s\t%s\t%s\n",
+                unit_section_name(verbs[i].section), verbs[i].key,
+                status_name(verbs[i].status), verbs[i].note ? verbs[i].note : "-");
+    }
+}

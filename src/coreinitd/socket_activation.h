@@ -19,4 +19,7 @@ typedef struct {
 int socket_activation_start(sd_event *event, Unit *units, size_t unit_count);
 void socket_activation_stop(void);
 
+/* 1 if `unit` currently has an open listening socket. */
+int socket_activation_is_listening(const Unit *unit);
+
 #endif

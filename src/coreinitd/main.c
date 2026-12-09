@@ -11,10 +11,12 @@
 #include <sys/types.h>
 #include <systemd/sd-event.h>
 #include "unit_loader.h"
+#include "unit_verbs.h"
+#include "control.h"
 #include "config.h"
 
 #ifndef PROJECT_VERSION
-#define PROJECT_VERSION "0.14"
+#define PROJECT_VERSION "unknown"
 #endif
 
 static CoreinitdConfig config;
@@ -27,6 +29,12 @@ typedef struct {
     const char *drop_in_dir;
     const char *show_unit;
     int list_units;
+    int list_verbs;
+    int verbose;
+    int no_control;
+    const char *control_socket;
+    int cmd_argc;           /* >0: act as a client for the running daemon */
+    char **cmd_argv;
     int check_only;
     int no_services;
     int no_sockets;
@@ -54,7 +62,8 @@ static const char *unit_type_name(UnitType type) {
 static void print_help(const char *argv0) {
     printf("coreinitd - small systemd-like service/socket/timer daemon\n\n");
     printf("Usage:\n");
-    printf("  %s [OPTIONS]\n\n", argv0);
+    printf("  %s [OPTIONS]                 Run the daemon\n", argv0);
+    printf("  %s [OPTIONS] COMMAND [ARGS]  Control a running daemon\n\n", argv0);
     printf("Core options:\n");
     printf("  -h, --help                 Show this help text and exit\n");
     printf("  -V, --version              Show version and exit\n");
@@ -63,6 +72,8 @@ static void print_help(const char *argv0) {
     printf("      --drop-in DIR          Load extra unit snippets from DIR after the main unit dir\n");
     printf("      --check                Parse configuration and unit files, then exit\n");
     printf("      --list-units           Parse units and print a compact unit table\n");
+    printf("      --list-verbs           Print which unit-file verbs are implemented, parsed-only or missing\n");
+    printf("  -v, --verbose              Warn about unit-file verbs that are unknown or not handled yet\n");
     printf("      --show-unit UNIT       Print parsed fields for UNIT (name or path)\n\n");
     printf("Daemon/test controls:\n");
     printf("      --no-services          Do not auto-start plain .service units\n");
@@ -70,8 +81,20 @@ static void print_help(const char *argv0) {
     printf("      --no-timers            Do not schedule .timer units\n");
     printf("      --run-for-sec SEC      Leave the event loop after SEC seconds (test/smoke mode)\n");
     printf("      --timer-fires N        Leave after N timer callbacks (tests OnUnitActiveSec recurrence)\n\n");
+    printf("      --no-control           Do not open the control socket\n");
+    printf("      --control-socket PATH  Control socket to listen on / connect to\n");
+    printf("                             (default: $COREINITD_SOCKET, $XDG_RUNTIME_DIR/coreinitd/control.sock,\n");
+    printf("                              /run/coreinitd/control.sock for root)\n\n");
+    printf("Commands (talk to the running daemon; exit code 3 = not active / daemon not running):\n");
+    printf("  start UNIT                 Start a service\n");
+    printf("  stop UNIT                  Stop a service (SIGTERM, then SIGKILL after TimeoutStopSec=)\n");
+    printf("  restart UNIT               Stop and start a service\n");
+    printf("  status [UNIT]              Show one unit, or a table of all units\n");
+    printf("  set-environment VAR=VALUE...   Set variables in the manager environment\n");
+    printf("  unset-environment VAR...       Remove variables from the manager environment\n");
+    printf("  show-environment               Print the manager environment\n\n");
     printf("Argument roadmap:\n");
-    printf("  start|stop|restart UNIT, status UNIT, cat UNIT, verify UNIT,\n");
+    printf("  cat UNIT, verify UNIT, reload,\n");
     printf("  daemon --foreground, --log-level LEVEL, --pid-file PATH, --state-dir DIR,\n");
     printf("  timer trigger UNIT, timer list, socket list, socket fdinfo UNIT,\n");
     printf("  --user/--system, --root DIR, --set KEY=VALUE, --drop-in DIR, --dry-run.\n");
@@ -139,12 +162,29 @@ static int parse_cli(int argc, char **argv, CoreinitdCliOptions *opts) {
             opts->check_only = 1;
         } else if (strcmp(arg, "--list-units") == 0) {
             opts->list_units = 1;
+        } else if (strcmp(arg, "--list-verbs") == 0) {
+            opts->list_verbs = 1;
+        } else if (strcmp(arg, "-v") == 0 || strcmp(arg, "--verbose") == 0) {
+            opts->verbose = 1;
         } else if (strcmp(arg, "--no-services") == 0) {
             opts->no_services = 1;
         } else if (strcmp(arg, "--no-sockets") == 0) {
             opts->no_sockets = 1;
         } else if (strcmp(arg, "--no-timers") == 0) {
             opts->no_timers = 1;
+        } else if (strcmp(arg, "--no-control") == 0) {
+            opts->no_control = 1;
+        } else if (strcmp(arg, "--control-socket") == 0) {
+            if (++i >= argc) {
+                fprintf(stderr, "%s requires a path\n", arg);
+                return -1;
+            }
+            opts->control_socket = argv[i];
+        } else if (control_is_command(arg)) {
+            /* Everything from here on belongs to the command. */
+            opts->cmd_argc = argc - i;
+            opts->cmd_argv = argv + i;
+            break;
         } else {
             fprintf(stderr, "Unknown option: %s\nTry '%s --help'.\n", arg, argv[0]);
             return -1;
@@ -365,6 +405,16 @@ int main(int argc, char **argv) {
     if (parse_cli(argc, argv, &cli) < 0)
         return 2;
 
+    if (cli.list_verbs) {
+        unit_verbs_print_table(stdout);
+        return 0;
+    }
+
+    if (cli.cmd_argc > 0)
+        return control_client(cli.control_socket, cli.cmd_argc, cli.cmd_argv);
+
+    coreinitd_set_verbose(cli.verbose);
+
     fprintf(stderr, "[coreinitd-main] Starting...\n");
 
     const char *config_path = cli.config_path ? cli.config_path : coreinitd_config_path();
@@ -424,12 +474,18 @@ int main(int argc, char **argv) {
     if (!cli.no_timers)
         timerd_start(event, loaded_units, unit_count);
 
+    // Control socket for `coreinitd start|stop|restart|status|set-environment ...`.
+    // Not fatal if it cannot be opened (e.g. another daemon owns the socket).
+    if (!cli.no_control)
+        control_start(event, loaded_units, unit_count, cli.control_socket);
+
     if (schedule_run_for_timeout(cli.run_for_sec) < 0)
         return 1;
 
     int ret = event_loop_run();
 
     //Stop, Teardown
+    control_stop();
     service_manager_stop_all();
     timerd_stop(event);
     socket_activation_stop();

@@ -1,6 +1,9 @@
 project('coreinitd', 'c',
-  version : '0.14',
+  version : '0.15',
   default_options : ['warning_level=2', 'c_std=gnu11'])
+
+# Single source of truth for the version printed by `coreinitd --version`.
+add_project_arguments('-DPROJECT_VERSION="@0@"'.format(meson.project_version()), language: 'c')
 
 # Prefer elogind first if present, else fallback to systemd
 libelogind = dependency('libelogind', required: false)
@@ -20,11 +23,13 @@ coreinitd_src = files(
   'src/coreinitd/main.c',
   'src/coreinitd/event_loop.c',
   'src/coreinitd/unit_loader.c',
+  'src/coreinitd/unit_verbs.c',
   'src/coreinitd/config.c',
   'src/coreinitd/socket_activation.c',
   'src/coreinitd/service_manager.c',
   'src/coreinitd/spawn_env.c',
   'src/coreinitd/exec_hooks.c',
+  'src/coreinitd/control.c',
   'src/coreinitd/timerd.c',
   'src/helpers/parse_sec-to-int.c'
 )
@@ -56,6 +61,7 @@ test('parse-sec', parse_sec_test)
 unit_parsing_test = executable('test-unit-parsing',
   'tests/test-unit-parsing.c',
   'src/coreinitd/unit_loader.c',
+  'src/coreinitd/unit_verbs.c',
   include_directories: include_directories('src/coreinitd'))
 
 test('unit-parsing', unit_parsing_test,
@@ -143,4 +149,31 @@ test('set-environment',
   env: {'COREINITD_BIN': coreinitd.full_path()},
   workdir: meson.project_source_root(),
   timeout: 15,
+  depends: coreinitd)
+
+unit_verbs_test = executable('test-unit-verbs',
+  'tests/test-unit-verbs.c',
+  'src/coreinitd/unit_verbs.c',
+  include_directories: include_directories('src/coreinitd'))
+
+test('unit-verbs', unit_verbs_test)
+
+control_test = executable('test-control',
+  'tests/test-control.c',
+  'src/coreinitd/control.c',
+  'src/coreinitd/service_manager.c',
+  'src/coreinitd/spawn_env.c',
+  'src/coreinitd/exec_hooks.c',
+  'src/coreinitd/config.c',
+  'src/helpers/parse_sec-to-int.c',
+  dependencies: libsd,
+  include_directories: include_directories('src/coreinitd'))
+
+test('control', control_test)
+
+test('control-commands',
+  find_program('tests/test-control-commands.sh'),
+  env: {'COREINITD_BIN': coreinitd.full_path()},
+  workdir: meson.project_source_root(),
+  timeout: 90,
   depends: coreinitd)

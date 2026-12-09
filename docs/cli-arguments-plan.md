@@ -20,15 +20,19 @@ requiring a full boot environment.
 - `--no-timers`: do not schedule timer units.
 - `--run-for-sec SEC`: automatically leave the event loop after a bounded smoke-test interval.
 - `--timer-fires N`: automatically leave the event loop after N timer callbacks; this is intended to test recurring timers.
+- `-v`, `--verbose`: warn about unit-file verbs that are unknown, parsed but not acted on, or not implemented yet.
+- `--list-verbs`: print the table of known unit-file verbs with their implementation status.
+- `--no-control`, `--control-socket PATH`: disable the control socket, or choose its path (also `$COREINITD_SOCKET`).
+- `start UNIT`, `stop UNIT`, `restart UNIT`, `status [UNIT]`: talk to the running daemon over the control socket. They need the daemon because process state lives in it. Services only; `status` exits 0 (active), 3 (not active) or 4 (no such unit).
+- `set-environment VAR=VALUE...`, `unset-environment VAR...`, `show-environment`: change or print the manager environment that later services inherit.
 
 ## Near-term UNIXy command ideas
 
 ### Unit-oriented subcommands
 
-- `start UNIT`: start one parsed service immediately.
-- `stop UNIT`: stop a tracked service process.
-- `restart UNIT`: stop and start a tracked service.
-- `status [UNIT]`: print service state, PIDs, sockets, and timer next-fire information.
+`start`, `stop`, `restart` and `status` are implemented for services (see above). Still planned:
+
+- Starting and stopping `.socket` and `.timer` units at runtime, and timer next-fire information in `status`.
 - `cat UNIT`: print the resolved unit file.
 - `verify UNIT|DIR`: parse units and report unknown keys, missing target services, bad time values, and unsupported combinations.
 - `reload`: reload configuration and unit files.
@@ -68,6 +72,8 @@ The most useful immediate path is to make inspection and bounded test controls
 excellent before adding a long list of mutating subcommands. `--list-units`,
 `--show-unit`, `--check`, `--run-for-sec`, and `--timer-fires` let users see the
 parser, timer scheduler, and socket setup without needing init-system privileges.
-After that, the next best feature is `status`, because it will require coreinitd
-to maintain accurate process/timer/socket state that all later `stop`, `restart`,
-and reload controls can reuse.
+`status`, `start`, `stop` and `restart` now exist and use the control socket
+(`src/coreinitd/control.c`). The next useful steps are runtime control of socket
+and timer units, `reload`, and `verify UNIT|DIR`, which can reuse the unit-verb
+table (`--list-verbs`) to report unknown keys and unsupported combinations
+without starting the daemon.

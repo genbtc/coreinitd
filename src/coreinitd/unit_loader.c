@@ -1,4 +1,5 @@
 #include "unit_loader.h"
+#include "unit_verbs.h"
 #include <stdio.h>
 #include <string.h>
 #include <strings.h>
@@ -214,7 +215,9 @@ int load_unit(const char *path, Unit *out) {
 
     UnitSection section = UNIT_SECTION_NONE;
     char line[512];
+    int lineno = 0;
     while (fgets(line, sizeof(line), f)) {
+        lineno++;
         line[strcspn(line, "\r\n")] = 0;
         char *trimmed = trim(line);
 
@@ -223,6 +226,9 @@ int load_unit(const char *path, Unit *out) {
         if (trimmed[0] == '[') {
             section = parse_section(trimmed);
             out->last_section = section;
+            if (section == UNIT_SECTION_UNKNOWN && coreinitd_verbose())
+                fprintf(stderr, "[unit_loader] WARNING %s:%d: unknown section %s; its keys are not handled\n",
+                        path, lineno, trimmed);
             continue;
         }
 
@@ -232,6 +238,16 @@ int load_unit(const char *path, Unit *out) {
         *eq = 0;
         char *key = trim(trimmed);
         char *val = trim(eq + 1);
+
+        if (coreinitd_verbose()) {
+            char note[320];
+            if (unit_verb_classify(section, key, note, sizeof(note)) != VERB_CLASS_OK) {
+                int known = section != UNIT_SECTION_NONE && section != UNIT_SECTION_UNKNOWN;
+                fprintf(stderr, "[unit_loader] WARNING %s:%d: %s%s%s%s= %s\n",
+                        path, lineno, known ? "[" : "", known ? unit_section_name(section) : "",
+                        known ? "] " : "", key, note);
+            }
+        }
 
         parse_verb(out, section, key, val);
     }
