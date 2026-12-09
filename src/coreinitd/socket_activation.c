@@ -190,7 +190,7 @@ static void activate_matching_service(SocketActivation *sa) {
     if (service) {
         fprintf(stderr, "[socket_activation] Activating service %s for socket %s\n",
                 service->name, sa->unit->name);
-        service_manager_start(service);
+        service_manager_start_unit(service);
     } else {
         fprintf(stderr, "[socket_activation] No matching service for socket %s\n", sa->unit->name);
     }

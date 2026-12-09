@@ -74,6 +74,10 @@ static void parse_unit_verb(Unit *out, const char *key, const char *val) {
         append_value(&out->part_of, val);
     else if (strcasecmp(key, "Requires") == 0)
         append_value(&out->requires, val);
+    else if (strcasecmp(key, "Wants") == 0)
+        append_value(&out->wants, val);
+    else if (strcasecmp(key, "Before") == 0)
+        append_value(&out->before, val);
     else if (strcasecmp(key, "StartLimitBurst") == 0)
         out->start_limit_burst = atoi(val);
     else if (strcasecmp(key, "StartLimitIntervalSec") == 0)

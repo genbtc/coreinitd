@@ -109,7 +109,7 @@ static int on_timer_event(sd_event_source *s, uint64_t usec, void *userdata) {
     if (service) {
         fprintf(stderr, "[timerd] Triggering service %s from timer %s\n",
                 service->name, timer_unit->name);
-        service_manager_start(service);
+        service_manager_start_unit(service);
         ctx->fired_once = 1;
     } else {
         fprintf(stderr, "[timerd] Warning: No matching service found for timer %s\n",

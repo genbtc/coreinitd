@@ -42,4 +42,19 @@ int service_manager_restart(Unit *unit);
 int service_manager_state_text(const Unit *unit, char *buf, size_t len, int *active);
 void service_manager_stop_all(void);
 
+/*
+ * Dependency-aware entry points (After=/Before=/Requires=/Wants=/PartOf=).
+ * service_manager_set_units() registers the loaded unit table used to resolve names.
+ *   start_units:   start `roots` plus everything they pull in, in dependency order
+ *                  (0 = every root started or already running, -1 = some failed).
+ *   start_unit:    start_units() for one unit; returns -1 if that unit could not start.
+ *   stop_unit:     stop the unit and everything that Requires=/is PartOf= it.
+ *   restart_unit:  restart the unit and its currently running dependents.
+ */
+void service_manager_set_units(Unit *units, size_t count);
+int service_manager_start_units(Unit *const *roots, size_t nroots);
+int service_manager_start_unit(Unit *unit);
+int service_manager_stop_unit(Unit *unit);
+int service_manager_restart_unit(Unit *unit);
+
 #endif

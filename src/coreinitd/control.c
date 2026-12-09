@@ -223,7 +223,7 @@ static int cmd_start_stop_restart(Reply *r, const char *verb, const char *name) 
             return 0;
         }
 
-        if (service_manager_start(u) != 0) {
+        if (service_manager_start_unit(u) != 0) {
             say(r, "start: failed to start %s (see the daemon log)\n", base_name(u->name));
             return 1;
         }
@@ -234,7 +234,7 @@ static int cmd_start_stop_restart(Reply *r, const char *verb, const char *name) 
     }
 
     if (strcmp(verb, "stop") == 0) {
-        int rc = service_manager_stop(u);
+        int rc = service_manager_stop_unit(u);
         if (rc == 1) {
             say(r, "%s is not running\n", base_name(u->name));
             return 0;
@@ -245,7 +245,7 @@ static int cmd_start_stop_restart(Reply *r, const char *verb, const char *name) 
     }
 
     /* restart */
-    if (service_manager_restart(u) != 0) {
+    if (service_manager_restart_unit(u) != 0) {
         say(r, "restart: failed to restart %s (see the daemon log)\n", base_name(u->name));
         return 1;
     }

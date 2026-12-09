@@ -39,6 +39,8 @@ typedef struct {
     UnitStringList documentation;
     UnitStringList part_of;
     UnitStringList requires;
+    UnitStringList wants;
+    UnitStringList before;
     int start_limit_burst;
     char start_limit_interval_sec[32];
 

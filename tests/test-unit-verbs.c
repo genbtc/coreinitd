@@ -33,7 +33,7 @@ int main(void) {
     expect_class("case-insensitive", UNIT_SECTION_SERVICE, "execstart", VERB_CLASS_OK);
 
     /* Parsed but ignored at runtime. */
-    expect_class("After", UNIT_SECTION_UNIT, "After", VERB_CLASS_PARSED_ONLY);
+    expect_class("After", UNIT_SECTION_UNIT, "After", VERB_CLASS_OK);
     expect_class("Type", UNIT_SECTION_SERVICE, "Type", VERB_CLASS_PARSED_ONLY);
     expect_class("SocketMode", UNIT_SECTION_SOCKET, "SocketMode", VERB_CLASS_PARSED_ONLY);
     expect_class("WantedBy", UNIT_SECTION_INSTALL, "WantedBy", VERB_CLASS_PARSED_ONLY);
@@ -63,7 +63,8 @@ int main(void) {
     static const struct { UnitSection section; const char *key; } parsed[] = {
         { UNIT_SECTION_UNIT, "After" }, { UNIT_SECTION_UNIT, "Description" },
         { UNIT_SECTION_UNIT, "Documentation" }, { UNIT_SECTION_UNIT, "PartOf" },
-        { UNIT_SECTION_UNIT, "Requires" }, { UNIT_SECTION_UNIT, "StartLimitBurst" },
+        { UNIT_SECTION_UNIT, "Requires" }, { UNIT_SECTION_UNIT, "Wants" },
+        { UNIT_SECTION_UNIT, "Before" }, { UNIT_SECTION_UNIT, "StartLimitBurst" },
         { UNIT_SECTION_UNIT, "StartLimitIntervalSec" },
         { UNIT_SECTION_SERVICE, "AmbientCapabilities" }, { UNIT_SECTION_SERVICE, "BusName" },
         { UNIT_SECTION_SERVICE, "Environment" }, { UNIT_SECTION_SERVICE, "ExecReload" },

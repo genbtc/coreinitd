@@ -14,6 +14,7 @@
 #include "event_loop.h"
 #include "spawn_env.h"
 #include "exec_hooks.h"
+#include "dependency.h"
 
 int parse_sec_to_int(const char *str, int *out);
 
@@ -611,6 +612,117 @@ int service_manager_state_text(const Unit *unit, char *buf, size_t len, int *act
     return 0;
 }
 
+static Unit *known_units = NULL;
+static size_t known_count = 0;
+
+void service_manager_set_units(Unit *units, size_t count) {
+    known_units = units;
+    known_count = count;
+}
+
+static int entry_running(Unit *unit) {
+    ServiceEntry *e = find_entry(unit);
+    return e && e->pid > 0;
+}
+
+int service_manager_start_units(Unit *const *roots, size_t nroots) {
+    DependencyItem plan[COREINITD_MAX_UNITS_CAPACITY];
+    int failed[COREINITD_MAX_UNITS_CAPACITY] = {0};
+    int any_failed = 0;
+
+    size_t n = dependency_start_plan(known_units, known_count, roots, nroots, plan,
+                                     COREINITD_MAX_UNITS_CAPACITY);
+
+    for (size_t i = 0; i < n; i++) {
+        Unit *u = plan[i].unit;
+        const char *name = unit_name_or_unknown(u);
+
+        if (plan[i].broken) {
+            fprintf(stderr, "[service_manager] Not starting %s: %s\n", name, plan[i].reason);
+            failed[i] = any_failed = 1;
+            continue;
+        }
+
+        /* A Requires= dependency that failed to start fails this unit as well. */
+        size_t cursor = 0;
+        char dep_name[UNIT_VALUE_LEN];
+        int dep_failed = 0;
+        while (!dep_failed && dependency_next_name(&u->requires, &cursor, dep_name, sizeof(dep_name))) {
+            Unit *dep = dependency_find(known_units, known_count, dep_name);
+            for (size_t k = 0; dep && k < i; k++)
+                if (plan[k].unit == dep && failed[k]) {
+                    fprintf(stderr, "[service_manager] Not starting %s: required unit %s failed to start\n",
+                            name, dep_name);
+                    dep_failed = 1;
+                }
+        }
+        if (dep_failed) {
+            failed[i] = any_failed = 1;
+            continue;
+        }
+
+        if (entry_running(u))
+            continue;
+        if (service_manager_start(u) != 0)
+            failed[i] = any_failed = 1;
+    }
+
+    return any_failed ? -1 : 0;
+}
+
+int service_manager_start_unit(Unit *unit) {
+    if (!unit)
+        return -1;
+    if (!known_units) {            /* no registry (e.g. unit tests): plain start */
+        return service_manager_start(unit);
+    }
+
+    Unit *root = unit;
+    if (service_manager_start_units(&root, 1) == 0)
+        return 0;
+
+    /* A failing optional (Wants=) dependency must not fail the requested unit. */
+    return entry_running(unit) ? 0 : -1;
+}
+
+int service_manager_stop_unit(Unit *unit) {
+    Unit *deps[COREINITD_MAX_UNITS_CAPACITY];
+    Unit *sorted[COREINITD_MAX_UNITS_CAPACITY];
+    size_t n = known_units ? dependency_dependents(known_units, known_count, unit, deps,
+                                                   COREINITD_MAX_UNITS_CAPACITY) : 0;
+
+    /* Dependents go first, in reverse start order. */
+    if (n > 0) {
+        dependency_sort(deps, n, sorted, NULL);
+        for (size_t i = n; i-- > 0;) {
+            if (service_manager_stop(sorted[i]) == 0)
+                fprintf(stderr, "[service_manager] Stopping %s (depends on %s)\n",
+                        unit_name_or_unknown(sorted[i]), unit_name_or_unknown(unit));
+        }
+    }
+    return service_manager_stop(unit);
+}
+
+int service_manager_restart_unit(Unit *unit) {
+    Unit *deps[COREINITD_MAX_UNITS_CAPACITY];
+    Unit *sorted[COREINITD_MAX_UNITS_CAPACITY];
+    size_t n = known_units ? dependency_dependents(known_units, known_count, unit, deps,
+                                                   COREINITD_MAX_UNITS_CAPACITY) : 0;
+
+    int rc = service_manager_restart(unit);
+    if (n > 0) {
+        dependency_sort(deps, n, sorted, NULL);
+        for (size_t i = 0; i < n; i++) {
+            if (!entry_running(sorted[i]))
+                continue;               /* only restart dependents that are up */
+            fprintf(stderr, "[service_manager] Restarting %s (depends on %s)\n",
+                    unit_name_or_unknown(sorted[i]), unit_name_or_unknown(unit));
+            service_manager_restart(sorted[i]);
+        }
+    }
+    return rc;
+}
+
 void service_manager_stop_all(void) {
     if (service_count == 0) {
         fprintf(stderr, "[service_manager] No services to stop\n");
@@ -619,33 +731,74 @@ void service_manager_stop_all(void) {
 
     fprintf(stderr, "[service_manager] Stopping %zu service(s)...\n", service_count);
 
-    for (size_t i = 0; i < service_count; i++) {
-        ServiceEntry *entry = &service_table[i];
-        entry->stopping = 1;
-        entry->restart_after_stop = 0;
-        if (entry->pid > 0) {
+    /* Reverse dependency order: stop the units that start last first, one level at a time.
+     * Units in the same level are independent and stop in parallel. */
+    Unit *set[COREINITD_MAX_SERVICES_CAPACITY];
+    Unit *sorted[COREINITD_MAX_SERVICES_CAPACITY];
+    size_t level[COREINITD_MAX_SERVICES_CAPACITY];
+    size_t n = service_count;
+    size_t max_level = 0;
+
+    for (size_t i = 0; i < n; i++)
+        set[i] = service_table[i].unit;
+    dependency_sort(set, n, sorted, level);
+    for (size_t i = 0; i < n; i++)
+        if (level[i] > max_level) max_level = level[i];
+
+    for (size_t l = max_level + 1; l-- > 0;) {
+        pid_t pids[COREINITD_MAX_SERVICES_CAPACITY];
+        Unit *units_in_level[COREINITD_MAX_SERVICES_CAPACITY];
+        size_t m = 0;
+        int wait_ms = 1000;
+
+        for (size_t i = 0; i < n; i++) {
+            if (level[i] != l) continue;
+            ServiceEntry *entry = find_entry(sorted[i]);
+            if (!entry) continue;
+            entry->stopping = 1;
+            entry->restart_after_stop = 0;
+            if (entry->pid <= 0) continue;
             entry->state = SERVICE_STOPPING;
             fprintf(stderr, "[service_manager] Sending SIGTERM to %s (PID %d)\n",
                     unit_name_or_unknown(entry->unit), entry->pid);
             signal_service(entry->unit, entry->pid, SIGTERM);
+            pids[m] = entry->pid;
+            units_in_level[m++] = entry->unit;
+            int t = parse_seconds_or_default(entry->unit->timeout_stop_sec,
+                                             sizeof(entry->unit->timeout_stop_sec), 5) * 1000;
+            if (t > wait_ms) wait_ms = t;
         }
-    }
 
-    sleep(1);
-
-    for (size_t i = 0; i < service_count; i++) {
-        ServiceEntry *entry = &service_table[i];
-        if (entry->pid > 0 && kill(entry->pid, 0) == 0) {
-            fprintf(stderr, "[service_manager] Sending SIGKILL to %s (PID %d)\n",
-                    unit_name_or_unknown(entry->unit), entry->pid);
-            signal_service(entry->unit, entry->pid, SIGKILL);
+        /* Wait for this level to exit (bounded by the longest TimeoutStopSec in it). */
+        for (int waited = 0; m > 0 && waited <= wait_ms; waited += 20) {
+            pid_t pid;
+            int status;
+            while ((pid = waitpid(-1, &status, WNOHANG)) > 0)
+                service_manager_reap_status(pid, status);
+            int alive = 0;
+            for (size_t i = 0; i < m; i++)
+                if (find_entry(units_in_level[i])->pid > 0) alive = 1;
+            if (!alive) break;
+            usleep(20000);
         }
-    }
 
-    pid_t pid;
-    int status;
-    while ((pid = waitpid(-1, &status, WNOHANG)) > 0)
-        service_manager_reap_status(pid, status);
+        /* Anything still alive, or left behind in the process group, gets SIGKILL. */
+        for (size_t i = 0; i < m; i++) {
+            ServiceEntry *entry = find_entry(units_in_level[i]);
+            if (entry->pid > 0) {
+                fprintf(stderr, "[service_manager] Sending SIGKILL to %s (PID %d)\n",
+                        unit_name_or_unknown(entry->unit), entry->pid);
+                signal_service(entry->unit, entry->pid, SIGKILL);
+            } else if (strcasecmp(units_in_level[i]->kill_mode, "process") != 0) {
+                kill(-pids[i], SIGKILL);   /* stragglers of an exited wrapper; ESRCH is fine */
+            }
+        }
+
+        pid_t pid;
+        int status;
+        while ((pid = waitpid(-1, &status, WNOHANG)) > 0)
+            service_manager_reap_status(pid, status);
+    }
 
     fprintf(stderr, "[service_manager] All services stopped\n");
 }
