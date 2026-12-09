@@ -1,6 +1,7 @@
 #ifndef COREINITD_SERVICE_MANAGER_H
 #define COREINITD_SERVICE_MANAGER_H
 
+#include <stddef.h>
 #include <sys/types.h>
 #include "unit_loader.h"
 
@@ -19,12 +20,26 @@ typedef struct {
     int last_status;
     int restart_count;
     int stopping;
+    int restart_after_stop;   /* set by `restart`: spawn again once the old process is reaped */
 } ServiceEntry;
 
 int service_manager_start(Unit *unit);
 void service_manager_reap(pid_t pid);
 void service_manager_reap_status(pid_t pid, int status);
 void service_manager_status(void);
+
+/*
+ * Manual control (used by the control socket).
+ *   service_manager_stop:    0 = SIGTERM sent (SIGKILL follows after TimeoutStopSec=) or a pending
+ *                            restart was cancelled, 1 = the service was not running.
+ *   service_manager_restart: 0 = restart scheduled / service started, -1 = could not start.
+ *   service_manager_state_text: one-line state ("active (running), PID 42, ..."); returns 1 if the
+ *                            service has never been started, 0 otherwise. `active` (optional) is set
+ *                            to 1 when the service is running.
+ */
+int service_manager_stop(Unit *unit);
+int service_manager_restart(Unit *unit);
+int service_manager_state_text(const Unit *unit, char *buf, size_t len, int *active);
 void service_manager_stop_all(void);
 
 #endif
