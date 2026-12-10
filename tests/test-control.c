@@ -91,7 +91,13 @@ int main(void) {
     /* Even a one-byte-too-small buffer (reply fills it exactly) must be marked. */
     char tiny[8];
     expect_int("tiny rc", control_handle_request("status", tiny, sizeof(tiny)), 0);
-    expect_contains("tiny marker", tiny, "truncated");
+    expect_contains("tiny marker", tiny, "[...]");
+    expect_int("tiny stays terminated", strlen(tiny) < sizeof(tiny), 1);
+
+    /* A buffer too small even for the short marker is dotted out, never overrun. */
+    char minuscule[3];
+    expect_int("minuscule rc", control_handle_request("status", minuscule, sizeof(minuscule)), 0);
+    expect_int("minuscule terminated", strlen(minuscule) < sizeof(minuscule), 1);
 
     /* Socket path resolution: override wins, then $COREINITD_SOCKET, then XDG. */
     char path[256];

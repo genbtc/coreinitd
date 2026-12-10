@@ -5,6 +5,7 @@
 #include <strings.h>
 #include <stdlib.h>
 #include <ctype.h>
+#include <errno.h>
 
 static UnitType infer_unit_type(const char *filename) {
     if (!filename) return UNIT_UNKNOWN;
@@ -26,12 +27,23 @@ static char *trim(char *s) {
     return s;
 }
 
+/* Where the line being parsed came from, so truncation warnings can point at it. */
+static const char *current_path = NULL;
+static int current_line = 0;
+
 static void copy_value(char *dst, size_t dst_len, const char *val) {
     if (!dst || dst_len == 0) return;
     if (!val) val = "";
 
-    strncpy(dst, val, dst_len - 1);
-    dst[dst_len - 1] = '\0';
+    size_t len = strlen(val);
+    if (len >= dst_len) {
+        /* A silently shortened ExecStart= would run a different command, so always say so. */
+        fprintf(stderr, "[unit_loader] WARNING %s:%d: value is %zu bytes, longer than the %zu-byte limit; truncated\n",
+                current_path ? current_path : "?", current_line, len, dst_len - 1);
+        len = dst_len - 1;
+    }
+    memcpy(dst, val, len);
+    dst[len] = '\0';
 }
 
 static void append_value(UnitStringList *list, const char *val) {
@@ -206,6 +218,118 @@ static void parse_verb(Unit *out, UnitSection section, const char *key, const ch
     }
 }
 
+typedef enum {
+    LINE_OK,
+    LINE_EOF,        /* nothing left to read */
+    LINE_TOO_LONG,   /* did not fit; the rest of the line was consumed and dropped */
+    LINE_INVALID,    /* contains a NUL byte */
+    LINE_IO_ERROR
+} LineStatus;
+
+/*
+ * Read one physical line into buf (capacity cap >= 1), without the line ending.
+ * Never writes past buf[cap - 1]; buf is always NUL terminated. *len is the stored
+ * length and *continues says whether the line ended in a backslash (also when the
+ * line was too long to store, so continuation lines can still be skipped as a unit).
+ */
+static LineStatus read_physical_line(FILE *f, char *buf, size_t cap, size_t *len, int *continues) {
+    size_t n = 0;
+    int too_long = 0, has_nul = 0, saw_any = 0, last = 0, c;
+
+    *len = 0;
+    *continues = 0;
+    if (cap == 0)
+        return LINE_IO_ERROR;
+    buf[0] = '\0';
+
+    while ((c = fgetc(f)) != EOF) {
+        saw_any = 1;
+        if (c == '\n')
+            break;
+        if (c == '\0')
+            has_nul = 1;
+        last = c;
+        if (n + 1 < cap)
+            buf[n++] = (char)c;
+        else
+            too_long = 1;
+    }
+
+    if (c == EOF && ferror(f))
+        return LINE_IO_ERROR;
+    if (c == EOF && !saw_any)
+        return LINE_EOF;
+
+    /* Tolerate CRLF files. */
+    if (!too_long && n > 0 && buf[n - 1] == '\r') {
+        n--;
+        last = n > 0 ? (unsigned char)buf[n - 1] : 0;
+    }
+    buf[n] = '\0';
+    *len = n;
+    *continues = (last == '\\');
+
+    if (has_nul)
+        return LINE_INVALID;
+    return too_long ? LINE_TOO_LONG : LINE_OK;
+}
+
+/*
+ * Read one logical line: physical lines ending in a backslash are joined with a single
+ * space, as in systemd. *lineno is advanced past every physical line consumed and
+ * *first_lineno is set to the number of the first one. On any status other than LINE_OK
+ * the whole logical line (including its continuations) has been consumed and dropped.
+ */
+static LineStatus read_logical_line(FILE *f, char *line, size_t cap, int *lineno, int *first_lineno) {
+    char piece[UNIT_LINE_MAX];
+    size_t len = 0;
+    LineStatus result = LINE_OK;
+    int joined = 0, continues;
+
+    line[0] = '\0';
+    *first_lineno = *lineno + 1;
+
+    do {
+        size_t plen;
+        LineStatus st = read_physical_line(f, piece, sizeof(piece), &plen, &continues);
+
+        if (st == LINE_IO_ERROR)
+            return st;
+        if (st == LINE_EOF)           /* also covers a dangling backslash at end of file */
+            return joined ? result : LINE_EOF;
+        (*lineno)++;
+
+        if (st != LINE_OK) {
+            if (result == LINE_OK)
+                result = st;
+        } else if (result == LINE_OK) {
+            char *text = piece;
+            if (continues && plen > 0)
+                piece[--plen] = '\0';  /* drop the backslash */
+            while (plen > 0 && isspace((unsigned char)piece[plen - 1]))
+                piece[--plen] = '\0';
+            if (joined)
+                while (isspace((unsigned char)*text))
+                    text++;
+            size_t tlen = strlen(text);
+            size_t need = tlen + (joined && len > 0 ? 1 : 0);
+
+            if (need >= cap - len) {
+                result = LINE_TOO_LONG;
+            } else {
+                if (joined && len > 0)
+                    line[len++] = ' ';
+                memcpy(line + len, text, tlen);
+                len += tlen;
+                line[len] = '\0';
+            }
+        }
+        joined = 1;
+    } while (continues);
+
+    return result;
+}
+
 int load_unit(const char *path, Unit *out) {
     if (!path || !out) return -1;
 
@@ -218,11 +342,33 @@ int load_unit(const char *path, Unit *out) {
     copy_value(out->name, sizeof(out->name), path);
 
     UnitSection section = UNIT_SECTION_NONE;
-    char line[512];
+    char line[UNIT_LINE_MAX];
     int lineno = 0;
-    while (fgets(line, sizeof(line), f)) {
-        lineno++;
-        line[strcspn(line, "\r\n")] = 0;
+    int rc = 0;
+    current_path = path;
+
+    for (;;) {
+        int first_line;
+        LineStatus st = read_logical_line(f, line, sizeof(line), &lineno, &first_line);
+        current_line = first_line;
+
+        if (st == LINE_EOF)
+            break;
+        if (st == LINE_IO_ERROR) {
+            fprintf(stderr, "[unit_loader] ERROR %s:%d: read error: %s\n", path, first_line, strerror(errno));
+            rc = -1;
+            break;
+        }
+        if (st == LINE_TOO_LONG) {
+            fprintf(stderr, "[unit_loader] WARNING %s:%d: line longer than %d bytes; ignored\n",
+                    path, first_line, UNIT_LINE_MAX - 1);
+            continue;
+        }
+        if (st == LINE_INVALID) {
+            fprintf(stderr, "[unit_loader] WARNING %s:%d: line contains a NUL byte; ignored\n", path, first_line);
+            continue;
+        }
+
         char *trimmed = trim(line);
 
         if (trimmed[0] == '\0' || trimmed[0] == '#' || trimmed[0] == ';') continue;
@@ -232,7 +378,7 @@ int load_unit(const char *path, Unit *out) {
             out->last_section = section;
             if (section == UNIT_SECTION_UNKNOWN && coreinitd_verbose())
                 fprintf(stderr, "[unit_loader] WARNING %s:%d: unknown section %s; its keys are not handled\n",
-                        path, lineno, trimmed);
+                        path, first_line, trimmed);
             continue;
         }
 
@@ -248,7 +394,7 @@ int load_unit(const char *path, Unit *out) {
             if (unit_verb_classify(section, key, note, sizeof(note)) != VERB_CLASS_OK) {
                 int known = section != UNIT_SECTION_NONE && section != UNIT_SECTION_UNKNOWN;
                 fprintf(stderr, "[unit_loader] WARNING %s:%d: %s%s%s%s= %s\n",
-                        path, lineno, known ? "[" : "", known ? unit_section_name(section) : "",
+                        path, first_line, known ? "[" : "", known ? unit_section_name(section) : "",
                         known ? "] " : "", key, note);
             }
         }
@@ -256,6 +402,11 @@ int load_unit(const char *path, Unit *out) {
         parse_verb(out, section, key, val);
     }
 
-    fclose(f);
-    return 0;
+    current_path = NULL;
+    current_line = 0;
+    if (fclose(f) != 0 && rc == 0) {
+        fprintf(stderr, "[unit_loader] ERROR %s: close failed: %s\n", path, strerror(errno));
+        rc = -1;
+    }
+    return rc;
 }

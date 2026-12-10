@@ -3,7 +3,8 @@
 
 #include <stddef.h>
 
-#define UNIT_VALUE_LEN 256
+#define UNIT_VALUE_LEN 512
+#define UNIT_LINE_MAX 4096   /* longest logical line in a unit file */
 #define UNIT_LIST_MAX 16
 
 typedef enum {
@@ -45,8 +46,8 @@ typedef struct {
     char start_limit_interval_sec[32];
 
     // [Service] verbs
-    char exec_reload[256];
-    char exec_start[256];
+    char exec_reload[1024];
+    char exec_start[1024];
     UnitStringList exec_start_post;
     char notify_access[32];
     int sandbox;

@@ -1,5 +1,5 @@
 project('coreinitd', 'c',
-  version : '0.16',
+  version : '0.17',
   default_options : ['warning_level=2', 'c_std=gnu11'])
 
 # Single source of truth for the version printed by `coreinitd --version`.
@@ -194,3 +194,11 @@ test('dependency-ordering',
   workdir: meson.project_source_root(),
   timeout: 60,
   depends: coreinitd)
+
+unit_limits_test = executable('test-unit-limits',
+  'tests/test-unit-limits.c',
+  'src/coreinitd/unit_loader.c',
+  'src/coreinitd/unit_verbs.c',
+  include_directories: include_directories('src/coreinitd'))
+
+test('unit-limits', unit_limits_test)

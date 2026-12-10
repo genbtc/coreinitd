@@ -4,7 +4,7 @@
 
 It uses `sd-event` from `libsystemd`/`libelogind` for the daemon event loop, but it does not depend on the systemd service manager and does not shell out to `systemctl`. The few `systemctl` calls found in real unit files (`set-environment` and friends) are handled inside the daemon, see [Manager environment](#manager-environment).
 
-Version 0.16. Maintainer: genBTC.
+Version 0.17. Maintainer: genBTC.
 
 ## Current Status
 
@@ -23,6 +23,7 @@ Version 0.16. Maintainer: genBTC.
 - `ExecStartPost=` runs for services (after the process is forked) and for sockets (once they are listening). A leading `-` ignores failure, and each command is limited to 10 seconds.
 - A control socket lets `coreinitd start|stop|restart|status|set-environment|unset-environment|show-environment` talk to the running daemon (see [Running](#running)). Each service runs in its own process group, so `stop`, `restart` and daemon shutdown signal the whole group (`KillMode=process` limits it to the main PID), with SIGKILL after `TimeoutStopSec=` (default 5s).
 - Dependency ordering (`src/coreinitd/dependency.c`): `After=`/`Before=` order service startup (and, reversed, daemon shutdown: units stop level by level, each level only after the previous one exited). `Requires=`/`Wants=` pull other services in when a unit starts (at boot and on `coreinitd start`), so a socket-activated or otherwise deferred dependency gets started too; a `Requires=` on a missing unit, or on one that failed to start, stops the dependent from starting, while a missing `Wants=` is only a warning. `coreinitd stop X` also stops every service that `Requires=` or is `PartOf=` X, and `restart X` restarts those that are running. Names may be space separated, bare names mean `.service`, and `*.target` references are ignored because coreinitd has no targets. Cycles are reported and broken in file order.
+- Unit files accept systemd-style line continuation (a trailing `\` joins the next line). `ExecStart=` may be up to 1023 bytes and other values up to 511; anything longer, including lines over 4095 bytes, is reported on stderr (always, not only with `--verbose`) instead of being silently cut.
 - `--verbose` warns about every unit-file verb that is unknown, parsed but not acted on, or not implemented yet, with `file:line`. `--list-verbs` prints the full table, which doubles as the TODO list for unit-file compatibility (`src/coreinitd/unit_verbs.c`).
 
 ### Manager environment

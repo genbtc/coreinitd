@@ -118,14 +118,32 @@ static void say(Reply *r, const char *fmt, ...) {
     r->pos += (size_t)n;
 }
 
-/* Make a truncated reply say so, instead of silently ending mid-output. */
+/*
+ * Make a truncated reply say so, instead of silently ending mid-output. The full marker
+ * is used when the buffer can hold it; a tiny buffer gets the short form, and one too
+ * small even for that is filled with dots. Never writes outside buf[0..len-1].
+ */
 static void finish_reply(Reply *r) {
-    if (!r->truncated)
+    static const char short_mark[] = "[...]";
+
+    if (!r->truncated || !r->buf || r->len == 0)
         return;
 
-    size_t mark = strlen(CONTROL_TRUNCATED_MARK);
-    size_t at = r->len > mark + 1 ? r->len - mark - 1 : 0;
-    memcpy(r->buf + at, CONTROL_TRUNCATED_MARK, mark + 1);
+    const char *mark = CONTROL_TRUNCATED_MARK;
+    size_t mark_len = strlen(mark);
+
+    if (r->len < mark_len + 1) {
+        mark = short_mark;
+        mark_len = sizeof(short_mark) - 1;
+    }
+
+    if (r->len < mark_len + 1) {
+        memset(r->buf, '.', r->len - 1);
+        r->buf[r->len - 1] = '\0';
+        return;
+    }
+
+    memcpy(r->buf + (r->len - mark_len - 1), mark, mark_len + 1);
 }
 
 /* ---- units ------------------------------------------------------------- */
