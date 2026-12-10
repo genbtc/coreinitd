@@ -68,7 +68,7 @@ int main(void) {
     init(&c[0], "p.service"); init(&c[1], "q.service");
     add(&c[0].after, "q"); add(&c[1].after, "p");
     Unit *cs[] = {&c[0], &c[1]}, *out[2];
-    size_t lvl[2];
+    size_t lvl[3];
     CHECK(dependency_sort(cs, 2, out, lvl) == 1, "cycle detected");
     CHECK(out[0] && out[1] && out[0] != out[1], "cycle keeps all units");
 

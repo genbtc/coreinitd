@@ -83,7 +83,10 @@ int dependency_sort(Unit *const *set, size_t n, Unit **out, size_t *level) {
     size_t lvl[DEP_MAX] = {0};
     int done[DEP_MAX] = {0};
 
-    if (n > DEP_MAX) n = DEP_MAX;
+    if (n > DEP_MAX) {
+        fprintf(stderr, "[dependency] %zu units exceed the supported %d; ordering only the first %d\n", n, DEP_MAX, DEP_MAX);
+        n = DEP_MAX;
+    }
     memset(edge, 0, sizeof(edge));
 
     for (size_t i = 0; i < n; i++) {
