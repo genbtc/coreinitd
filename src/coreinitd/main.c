@@ -452,6 +452,11 @@ int main(int argc, char **argv) {
 
     // Start services that are not activated by a socket or timer.
     // Socket- and timer-bound services are launched on demand by their activator.
+    // Services are started in dependency order (After=/Before=), and anything they
+    // Require=/Want= is pulled in even if it would otherwise be socket-activated.
+    service_manager_set_units(loaded_units, unit_count);
+    Unit *start_roots[COREINITD_MAX_UNITS_CAPACITY];
+    size_t root_count = 0;
     for (size_t i = 0; i < unit_count; i++) {
         if (loaded_units[i].type != UNIT_SERVICE)
             continue;
@@ -462,9 +467,10 @@ int main(int argc, char **argv) {
             continue;
         }
 
-        if (!cli.no_services)
-            service_manager_start(&loaded_units[i]);
+        start_roots[root_count++] = &loaded_units[i];
     }
+    if (!cli.no_services && root_count > 0)
+        service_manager_start_units(start_roots, root_count);
 
     // Initialize socket activation
     if (!cli.no_sockets)

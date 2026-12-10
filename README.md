@@ -4,7 +4,7 @@
 
 It uses `sd-event` from `libsystemd`/`libelogind` for the daemon event loop, but it does not depend on the systemd service manager and does not shell out to `systemctl`. The few `systemctl` calls found in real unit files (`set-environment` and friends) are handled inside the daemon, see [Manager environment](#manager-environment).
 
-Version 0.15. Maintainer: genBTC.
+Version 0.16. Maintainer: genBTC.
 
 ## Current Status
 
@@ -22,6 +22,7 @@ Version 0.15. Maintainer: genBTC.
 - `%t`, `%h`, `%n`, `%p`, `%u`, `%U` and `%%` specifiers are expanded in `ExecStart=`, `Environment=` values, `ExecStartPost=` and `ListenStream=`. Missing parent directories of a UNIX socket are created with `DirectoryMode=`.
 - `ExecStartPost=` runs for services (after the process is forked) and for sockets (once they are listening). A leading `-` ignores failure, and each command is limited to 10 seconds.
 - A control socket lets `coreinitd start|stop|restart|status|set-environment|unset-environment|show-environment` talk to the running daemon (see [Running](#running)). Each service runs in its own process group, so `stop`, `restart` and daemon shutdown signal the whole group (`KillMode=process` limits it to the main PID), with SIGKILL after `TimeoutStopSec=` (default 5s).
+- Dependency ordering (`src/coreinitd/dependency.c`): `After=`/`Before=` order service startup (and, reversed, daemon shutdown: units stop level by level, each level only after the previous one exited). `Requires=`/`Wants=` pull other services in when a unit starts (at boot and on `coreinitd start`), so a socket-activated or otherwise deferred dependency gets started too; a `Requires=` on a missing unit, or on one that failed to start, stops the dependent from starting, while a missing `Wants=` is only a warning. `coreinitd stop X` also stops every service that `Requires=` or is `PartOf=` X, and `restart X` restarts those that are running. Names may be space separated, bare names mean `.service`, and `*.target` references are ignored because coreinitd has no targets. Cycles are reported and broken in file order.
 - `--verbose` warns about every unit-file verb that is unknown, parsed but not acted on, or not implemented yet, with `file:line`. `--list-verbs` prints the full table, which doubles as the TODO list for unit-file compatibility (`src/coreinitd/unit_verbs.c`).
 
 ### Manager environment
@@ -39,7 +40,7 @@ A process cannot change the environment of its parent, so the variables do not r
 - `ExecStartPre=`, `ExecStop=`, `ExecReload=` are parsed but not run; `Type=notify|dbus` readiness is not implemented (every service is treated as `Type=simple`); command prefixes (`-`, `@`, `+`) are only honored for `ExecStartPost=`, not `ExecStart=`; a failing `ExecStartPost=` is logged but does not fail the unit.
 - Socket activation still accepts and closes client sockets; full `LISTEN_FDS`/`LISTEN_PID` descriptor passing into activated services is not implemented yet.
 - `Accept=yes` per-connection services are parsed but not implemented.
-- Dependency ordering (`After=`, `Requires=`, `PartOf=`) is parsed but not enforced, so units start in file order.
+- Dependency handling covers `After=`, `Before=`, `Requires=`, `Wants=` and `PartOf=` only. Ordering is spawn order (no readiness, see `Type=` above), so "After=db" does not wait for the database to accept connections. A runtime `stop` signals dependents first but does not wait for them before signalling the unit they depend on. `BindsTo=`, `Requisite=`, `Conflicts=`, `OnFailure=` and targets are not implemented.
 - Service supervision still needs more OpenRC/systemd parity: richer `start-stop-daemon`-style matching, pidfiles, user/group changes, readiness protocols, and interval-based start-limit windows.
 - Sandboxing/cgroups/seccomp helpers are present only as early scaffolding.
 - D-Bus/systemd-compatible unit management and a logging backend are not implemented.
@@ -123,7 +124,7 @@ Service, socket and unit tables are still static arrays, so these limits are cla
 
 ## Project Structure
 
-- `src/coreinitd/`: Core daemon source: `main.c`, `event_loop.c`, `unit_loader.c`, `config.c`, `service_manager.c`, `socket_activation.c`, `timerd.c`, `spawn_env.c` (`Environment=` and specifier expansion), `exec_hooks.c` (`ExecStartPost=` and the manager environment), `unit_verbs.c` (table of known unit-file verbs and their status, behind `--verbose`), `control.c` (control socket and the `start|stop|status|...` client).
+- `src/coreinitd/`: Core daemon source: `main.c`, `event_loop.c`, `unit_loader.c`, `config.c`, `service_manager.c`, `socket_activation.c`, `timerd.c`, `spawn_env.c` (`Environment=` and specifier expansion), `exec_hooks.c` (`ExecStartPost=` and the manager environment), `dependency.c` (dependency graph, start plan and ordering), `unit_verbs.c` (table of known unit-file verbs and their status, behind `--verbose`), `control.c` (control socket and the `start|stop|status|...` client).
 - `src/helpers/`: Small C helper programs: `parse_sec-to-int.c` (linked into the daemon), and the standalone `get_unit_info`, `listen_fds`, `notify_ready`, `sandbox_launch` and `example-daemon`.
 - `scripts/`: Shell scripts for bootstrapping and service management experiments.
 - `etc/coreinitd.conf`: Runtime daemon configuration.

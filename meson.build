@@ -1,5 +1,5 @@
 project('coreinitd', 'c',
-  version : '0.15',
+  version : '0.16',
   default_options : ['warning_level=2', 'c_std=gnu11'])
 
 # Single source of truth for the version printed by `coreinitd --version`.
@@ -27,6 +27,7 @@ coreinitd_src = files(
   'src/coreinitd/config.c',
   'src/coreinitd/socket_activation.c',
   'src/coreinitd/service_manager.c',
+  'src/coreinitd/dependency.c',
   'src/coreinitd/spawn_env.c',
   'src/coreinitd/exec_hooks.c',
   'src/coreinitd/control.c',
@@ -78,6 +79,7 @@ test('config-parsing', config_parsing_test,
 service_manager_safety_test = executable('test-service-manager-safety',
   'tests/test-service-manager-safety.c',
   'src/coreinitd/service_manager.c',
+  'src/coreinitd/dependency.c',
   'src/coreinitd/spawn_env.c',
   'src/coreinitd/exec_hooks.c',
   'src/coreinitd/config.c',
@@ -162,6 +164,7 @@ control_test = executable('test-control',
   'tests/test-control.c',
   'src/coreinitd/control.c',
   'src/coreinitd/service_manager.c',
+  'src/coreinitd/dependency.c',
   'src/coreinitd/spawn_env.c',
   'src/coreinitd/exec_hooks.c',
   'src/coreinitd/config.c',
@@ -176,4 +179,18 @@ test('control-commands',
   env: {'COREINITD_BIN': coreinitd.full_path()},
   workdir: meson.project_source_root(),
   timeout: 90,
+  depends: coreinitd)
+
+dependency_test = executable('test-dependency',
+  'tests/test-dependency.c',
+  'src/coreinitd/dependency.c',
+  include_directories: include_directories('src/coreinitd'))
+
+test('dependency', dependency_test)
+
+test('dependency-ordering',
+  find_program('tests/test-dependency-ordering.sh'),
+  env: {'COREINITD_BIN': coreinitd.full_path()},
+  workdir: meson.project_source_root(),
+  timeout: 60,
   depends: coreinitd)

@@ -171,6 +171,7 @@ expect_rc 1 set-environment 1bad=x
 
 # --- manager environment reaches services started later ---------------------
 expect_rc 0 set-environment 'FOO=two words' BAR=1
+rm -f "$ENVOUT"   # drop the dump from daemon startup so we wait for the new one
 expect_rc 0 start envdump
 i=0
 while [ $i -lt 30 ] && [ ! -s "$ENVOUT" ]; do sleep 0.1; i=$((i + 1)); done
