@@ -16,7 +16,7 @@ unit/config input or normal process chaos), capped at 10.
 | 6 | Medium | Negative or malformed time values and integer conversion edge cases | CWE-190 integer overflow or wraparound; CWE-20 improper input validation | Restart delay parsing falls back when the bounded time field is empty, malformed, or unterminated. | Clamp parsed seconds to a sane maximum before converting to microseconds. |
 | 6 | Medium | Ignored process-control syscall failures during shutdown | CWE-252 unchecked return value | Shutdown paths log intent and reap available children, but `kill()` failures are not yet classified per `errno`. | Handle `ESRCH`, `EPERM`, and transient errors separately and propagate degraded shutdown status. |
 | 5 | Medium | Shell command execution from unit files | CWE-78 command injection risk when unit files are not trusted | Existing behavior uses `/bin/sh -c` only after bounded `ExecStart` validation. | Prefer direct `execve` argv parsing for trusted systemd-like command lines or enforce trusted unit-file ownership/permissions. |
-| 4 | Low | Silent truncation of long unit values | CWE-20 improper input validation | Unit parsing preserves memory safety by truncating and NUL-terminating fixed-size destinations. | Emit warnings when truncation occurs so operators can fix invalid unit files. |
+| 4 | Low | Silent truncation of long unit values | CWE-20 improper input validation | Unit parsing truncates and NUL-terminates fixed-size destinations and now warns on stderr when it does; the line reader is bounded and drops overlong or NUL-containing lines. | Consider refusing (not truncating) over-long `ExecStart=`. |
 
 ## Baseline safety rules
 

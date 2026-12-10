@@ -1,5 +1,5 @@
 project('coreinitd', 'c',
-  version : '0.17',
+  version : '0.18',
   default_options : ['warning_level=2', 'c_std=gnu11'])
 
 # Single source of truth for the version printed by `coreinitd --version`.
