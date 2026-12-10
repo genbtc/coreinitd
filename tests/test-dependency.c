@@ -1,4 +1,5 @@
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "dependency.h"
 
@@ -33,8 +34,9 @@ int main(void) {
     add(&u[0].after, "b.service c.service");
     add(&u[3].before, "a.service");
     Unit *roots[] = {&u[0], &u[1], &u[2], &u[3]};
-    DependencyItem plan[8];
-    size_t n = dependency_start_plan(u, 6, roots, 4, plan, 8);
+    size_t n;
+    DependencyItem *plan = dependency_start_plan(u, 6, roots, 4, &n);
+    CHECK(plan != NULL, "plan");
     CHECK(n == 4, "plan size %zu", n);
     CHECK(pos(plan, n, &u[0]) == 3, "a last, got %d", pos(plan, n, &u[0]));
     CHECK(pos(plan, n, &u[1]) < pos(plan, n, &u[0]) && pos(plan, n, &u[2]) < pos(plan, n, &u[0]), "b,c before a");
@@ -45,7 +47,9 @@ int main(void) {
     add(&u[1].requires, "sockets.target");
     add(&u[4].requires, "f.service");
     Unit *root_b[] = {&u[1]};
-    n = dependency_start_plan(u, 6, root_b, 1, plan, 8);
+    free(plan);
+    plan = dependency_start_plan(u, 6, root_b, 1, &n);
+    CHECK(plan != NULL, "plan b");
     CHECK(n == 3, "closure size %zu", n);
     CHECK(pos(plan, n, &u[4]) >= 0 && pos(plan, n, &u[5]) >= 0, "e and f pulled in");
     for (size_t i = 0; i < n; i++) CHECK(!plan[i].broken, "nothing broken");
@@ -57,18 +61,22 @@ int main(void) {
     add(&v[1].requires, "x.service");
     add(&v[2].wants, "ghost2.service");
     Unit *vr[] = {&v[0], &v[1], &v[2]};
-    n = dependency_start_plan(v, 3, vr, 3, plan, 8);
+    free(plan);
+    plan = dependency_start_plan(v, 3, vr, 3, &n);
+    CHECK(plan != NULL, "plan v");
     CHECK(n == 3, "v plan");
     CHECK(plan[pos(plan, n, &v[0])].broken, "x broken");
     CHECK(plan[pos(plan, n, &v[1])].broken, "y broken (requires broken x)");
     CHECK(!plan[pos(plan, n, &v[2])].broken, "missing Wants= is not fatal");
+
+    free(plan);
 
     /* Cycle: still returns every unit, reports the cycle */
     Unit c[2];
     init(&c[0], "p.service"); init(&c[1], "q.service");
     add(&c[0].after, "q"); add(&c[1].after, "p");
     Unit *cs[] = {&c[0], &c[1]}, *out[2];
-    size_t lvl[3];
+    size_t lvl[3];  /* sized for the 3 unit sort below */
     CHECK(dependency_sort(cs, 2, out, lvl) == 1, "cycle detected");
     CHECK(out[0] && out[1] && out[0] != out[1], "cycle keeps all units");
 
@@ -86,10 +94,54 @@ int main(void) {
     init(&d[0], "base.service"); init(&d[1], "mid.service"); init(&d[2], "top.service"); init(&d[3], "other.service");
     add(&d[1].requires, "base"); add(&d[2].part_of, "mid.service");
     add(&d[3].after, "base");     /* ordering alone is not a dependency */
-    Unit *dep[4];
-    size_t dn = dependency_dependents(d, 4, &d[0], dep, 4);
-    CHECK(dn == 2, "dependents %zu", dn);
-    CHECK((dep[0] == &d[1] && dep[1] == &d[2]), "dependents order");
+    size_t dn;
+    Unit **dep = dependency_dependents(d, 4, &d[0], &dn);
+    CHECK(dep && dn == 2, "dependents %zu", dn);
+    CHECK(dep && dep[0] == &d[1] && dep[1] == &d[2], "dependents order");
+    free(dep);
+    dep = dependency_dependents(d, 4, &d[3], &dn);
+    CHECK(dep == NULL && dn == 0, "no dependents");
+
+    /* No ceiling: a 5000 unit chain (each After= the next name in file order reversed) orders correctly,
+     * pulls in through Requires= from the last unit, and finds dependents all the way down. */
+    enum { BIG = 5000 };
+    Unit *big = calloc(BIG, sizeof(Unit));
+    CHECK(big != NULL, "alloc big");
+    if (big) {
+        for (int i = 0; i < BIG; i++) {
+            char nm[64];
+            snprintf(nm, sizeof(nm), "u%04d.service", i);
+            init(&big[i], nm);
+            if (i > 0) {
+                snprintf(nm, sizeof(nm), "u%04d", i - 1);
+                add(&big[i].after, nm);
+                add(&big[i].requires, nm);
+            }
+        }
+        Unit *last = &big[BIG - 1];
+        size_t bn;
+        DependencyItem *bp = dependency_start_plan(big, BIG, &last, 1, &bn);
+        CHECK(bp && bn == BIG, "pulled in the whole chain (%zu)", bn);
+        for (size_t i = 0; bp && i < bn; i++)
+            if (bp[i].unit != &big[i] || bp[i].broken) { CHECK(0, "chain order wrong at %zu", i); break; }
+        free(bp);
+
+        size_t bd;
+        Unit **bdep = dependency_dependents(big, BIG, &big[0], &bd);
+        CHECK(bdep && bd == BIG - 1, "dependents of the chain head (%zu)", bd);
+        free(bdep);
+
+        /* reversed file order: the sort must still produce the chain order */
+        Unit **rev = calloc(BIG, sizeof(*rev)), **ord = calloc(BIG, sizeof(*ord));
+        size_t *lv = calloc(BIG, sizeof(*lv));
+        if (rev && ord && lv) {
+            for (int i = 0; i < BIG; i++) rev[i] = &big[BIG - 1 - i];
+            CHECK(dependency_sort(rev, BIG, ord, lv) == 0, "big sort");
+            CHECK(ord[0] == &big[0] && ord[BIG - 1] == &big[BIG - 1] && lv[BIG - 1] == BIG - 1, "big sort order/levels");
+        }
+        free(rev); free(ord); free(lv);
+        free(big);
+    }
 
     if (failures) return 1;
     printf("dependency tests passed\n");

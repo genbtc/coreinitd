@@ -1,134 +1,80 @@
-# coreinitd Design Document
+# coreinitd design
 
-coreinitd is a minimal, modular init and service supervision system, intended as a replacement for systemd in simple or controlled environments. 
-It is implemented primarily in C with a strong preference for simplicity, explicit behavior, and Bash integration where needed.
-
----
+coreinitd is a small, systemd-compatible-ish service manager written in C. It does **not** need to
+be PID 1 and is not an init: it is meant to run as a per-user or per-system manager that loads
+systemd-style unit files and supervises services, sockets and timers. It links `libsystemd` or
+`libelogind` only for the `sd-event` loop; it does not use the systemd manager, D-Bus or journald.
 
 ## Goals
 
-- Replace systemd for init, service, and socket activation
-- Avoid monolithic design: use discrete C modules
-- Use Unix domain sockets instead of IP networking
-- Prefer text-based logs (no journald requirement)
-- Minimal dependencies (uses `libsystemd` for `sd-event`, optional features)
+- Run real-world unit files (see `systemd-user/`) with predictable, documented behaviour.
+- Be inspectable: plain C modules, text logs on stderr, every unit-file verb classified as
+  implemented / parsed-only / TODO (`coreinitd --list-verbs`, `--verbose`).
+- Fail closed: a bad unit must never take the manager down (see `c-safety-risk-register.md`).
 
----
+Non-goals: reimplementing all of systemd, D-Bus management, a binary journal, being PID 1.
 
-## Component Overview
+## Process model
 
-### 🔁 `main.c`
-- Top-level init process (`PID 1`)
-- Initializes the `sd-event` loop
-- Loads unit files from the filesystem
-- Starts services and timers
-- Registers signal handlers (e.g. `SIGCHLD`)
-- Starts socket activation listener
+One single-threaded process driven by an `sd-event` loop. Services are `fork()`ed children, each in
+its own process group (`setpgid`) so `stop`/`restart`/shutdown can signal the whole group; SIGKILL
+follows after `TimeoutStopSec=`. `SIGCHLD` is reaped on the event loop.
 
----
+## Modules (`src/coreinitd/`)
 
-### ⚙️ `event_loop.[c|h]`
-- Wraps libsystemd's `sd-event`
-- Registers IO and signal handlers
-- Provides `event_loop_init()`, `event_loop_run()`, etc.
+| Module | Responsibility |
+| --- | --- |
+| `main.c` | CLI parsing, config + unit loading, start-up plan, event-loop run, ordered teardown. Also the client side of `start/stop/restart/status/*-environment`. |
+| `config.c` | `etc/coreinitd.conf` (`unit_dir`, `max_units`, `max_services`, `max_sockets`), clamped to compiled capacities. |
+| `unit_loader.c` | Bounded unit-file reader (continuations, 4095-byte lines, NUL/overlong rejection) and the per-section verb parsers filling `Unit`. |
+| `unit_verbs.c` | Table of known verbs and their status; drives `--verbose` warnings and `--list-verbs`. Keep it in sync with the parser (the `unit-verbs` test checks). |
+| `dependency.c` | Dependency graph: name resolution, Requires/Wants closure, After/Before topological order with levels, cycle handling, dependents for stop/restart. Heap based, no unit-count limit. |
+| `service_manager.c` | Service table, spawn/reap/restart, start limits, stop and kill escalation, dependency-aware `start_unit/stop_unit/restart_unit`, level-ordered shutdown. |
+| `socket_activation.c` | UNIX and IPv4 stream listeners; starts the bound service on a connection. |
+| `timerd.c` | `OnBootSec=` / `OnUnitActiveSec=` timers on the main loop. |
+| `control.c` | Control socket server (`SO_PEERCRED`, mode 0600) and client for the CLI verbs. |
+| `spawn_env.c` | `Environment=` and `%` specifier expansion. |
+| `exec_hooks.c` | `ExecStartPost=` and the in-daemon `systemctl set-environment` handling (manager environment). |
+| `event_loop.c` | `sd-event` wrapper and signal handling. |
 
----
+## Unit lifecycle
 
-### 📦 `unit_loader.[c|h]`
-- Loads `.service`, `.socket`, and `.timer` units
-- Parses directives like `ExecStart=`, `ListenStream=`
-- Populates global `Unit[]` table
-- Does no dependency resolution yet
+1. `main` loads every unit in the unit directory (plus drop-ins) into a table.
+2. Services without a `Socket=` link are *roots*. `service_manager_start_units()` asks
+   `dependency.c` for a plan: the roots plus everything they pull in through `Requires=`/`Wants=`,
+   ordered by `After=`/`Before=`. Units are spawned in that order; a missing or failed `Requires=`
+   fails the dependent, a missing `Wants=` only warns.
+3. Sockets and timers are armed afterwards; when they fire, the service goes through the same
+   dependency-aware start path.
+4. `coreinitd stop X` stops X's dependents (anything `Requires=`/`PartOf=` it) first; `restart`
+   restarts those that are running.
+5. Shutdown stops services in reverse dependency order, level by level, waiting for each level.
 
----
+Ordering is **spawn order only**: `Type=simple` has no readiness signal, so `After=` does not wait
+for a service to be ready. Closing that gap is the first item in `plan.md`.
 
-### 🔊 `socket_activation.[c|h]`
-- Handles all `.socket` unit logic
-- Creates and binds **Unix domain sockets** (not IP)
-- Registers them with `sd-event`
-- On client connection, triggers associated `.service`
-- Will eventually pass FDs using `LISTEN_FDS`
+## Manager environment
 
----
+`systemctl [--user] set-environment|unset-environment|import-environment` inside an
+`ExecStartPost=` is executed inside the daemon (it changes coreinitd's own environment, which later
+children inherit). `coreinitd set-environment` does the same through the control socket.
 
-### 🔧 `service_manager.[c|h]`
-- Starts `.service` units via `fork` and `exec`
-- Tracks running processes and status
-- Handles reaping via `SIGCHLD`
-- Will soon support socket FD passing and sandboxing
+## Limits and safety rules
 
----
+- Unit values are fixed-size fields (`ExecStart=` 1023 bytes, others 511); longer input is
+  truncated *with a warning*, never silently.
+- The unit, service and socket tables are statically sized (compile-time 64, lowered by config).
+  The dependency graph is not limited by them.
+- Treat unit files, config and child state as untrusted; NULL-check public entry points; check
+  allocation results and fail closed. See `c-safety-risk-register.md`.
+- CI-style check: build with `-Db_sanitize=address,undefined` and run `meson test`.
 
-### ⏰ `timerd.[c|h]` *(stub)*
-- Responsible for `.timer` units
-- Will schedule `ExecStart=` triggers for associated services
-- Currently only placeholder logic
-
----
-
-## Planned Features
-
-- [x] Service launching with `ExecStart`
-- [x] Unix socket activation
-- [ ] Pass socket FDs via `LISTEN_FDS` protocol
-- [ ] `Accept=yes` behavior (per-connection service forking)
-- [ ] Minimal sandboxing (chroot, seccomp, etc.)
-- [ ] `.timer` to `.service` integration
-- [ ] Unit dependency resolution: `Requires=`, `After=`
-- [ ] Reload support via `SIGHUP` or a control API
-- [ ] Basic CLI interface for unit management
-
----
-
-## Unit File Format
-
-Uses a simplified `.ini`-style format similar to systemd units:
-
-### Example `.service`:
-[Unit]
-Description=My Test Service
-
-[Service]
-ExecStart=/usr/bin/my-app
-### Example `.socket`:
-[Socket]
-ListenStream=/run/my-app.sock
-### Example `.timer`:
-[Timer]
-OnBootSec=5
-
----
-
-## Runtime Directory Layout
+## Directory layout
 
 | Path | Purpose |
-|------|---------|
-| `/etc/coreinitd/units/` | All unit files (`*.service`, `*.socket`, etc.) |
-| `/run/` | Socket files created by `.socket` units |
-| `/tmp/` | Temporary state if needed |
-| `/var/log/` | Logs (if used) |
-
----
-
-## Design Principles
-
-- **Separation of concerns**: each module handles one responsibility
-- **Minimal policy**: follow clear triggers, no auto-magic
-- **Event-driven**: `sd-event` loop is the core orchestrator
-- **No binary logs**: stdout/err redirection to files is sufficient
-- **No D-Bus requirement** (but may be integrated later)
-
----
-
-## Non-Goals
-
-- Re-implement full systemd feature set
-- Support arbitrary user sessions or graphical login
-- Provide network service supervision (for now)
-
----
-
-## Contributors
-
-Initial design and architecture by GenBTC, 2025.
-
+| --- | --- |
+| `etc/coreinitd.conf`, `etc/units/` | Default config and example units. |
+| `systemd-user/` | Real user units used for compatibility testing. |
+| `src/helpers/` | Small helper programs (`listen_fds`, `notify_ready`, `example-daemon`, ...). |
+| `tests/` | C unit tests and shell end-to-end tests (`meson test`). |
+| `docs/` | This file, `plan.md` (roadmap), and design notes for individual features. |

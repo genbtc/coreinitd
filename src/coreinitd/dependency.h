@@ -28,26 +28,36 @@ Unit *dependency_find(Unit *units, size_t count, const char *name);
 int dependency_is_target(const char *name);
 
 /*
- * Build the ordered start plan for `roots`: the roots plus everything they pull in
- * through Requires=/Wants= (services only), sorted so that After=/Before= is honoured.
- * Ties keep the order of `units`. Cycles are reported on stderr and broken in file order.
- * Missing Requires= units mark the item (and everything requiring it) broken; missing
- * Wants= units only produce a warning. Returns the number of items written to `plan`.
+ * No fixed limits: like systemd, the graph is built from heap storage sized by the number of
+ * units, so any number of units can be ordered. Functions that allocate return NULL (or -1)
+ * after logging when memory runs out; callers must treat that as "cannot order" and fail closed.
  */
-size_t dependency_start_plan(Unit *units, size_t count, Unit *const *roots, size_t nroots,
-                             DependencyItem *plan, size_t plan_cap);
 
 /*
- * Sort `set` (n units) into start order; `level[i]` receives the depth of out[i]
- * (0 = nothing in the set must start before it). Returns 1 if a cycle was found.
+ * Build the ordered start plan for `roots` (units inside `units[0..count)`): the roots plus
+ * everything they pull in through Requires=/Wants= (services only), sorted so that
+ * After=/Before= is honoured. Ties keep the order of `units`. Cycles are reported on stderr and
+ * broken in file order. Missing Requires= units mark the item (and everything requiring it)
+ * broken; missing Wants= units only produce a warning.
+ * Returns a malloc'd array of *n_out items (free() it), or NULL with *n_out == 0 on failure or
+ * when `roots` is empty.
+ */
+DependencyItem *dependency_start_plan(Unit *units, size_t count, Unit *const *roots, size_t nroots,
+                                      size_t *n_out);
+
+/*
+ * Sort `set` (n units) into start order; `level[i]` (optional, n entries) receives the depth of
+ * out[i] (0 = nothing in the set must start before it). `out` must hold n entries.
+ * Returns 0, 1 if a cycle was found (all units are still emitted), or -1 on allocation failure.
  */
 int dependency_sort(Unit *const *set, size_t n, Unit **out, size_t *level);
 
 /*
- * Units that must stop/restart together with `target`: everything that Requires= or is
- * PartOf= it, transitively (target itself excluded). Returns the count written to `out`.
+ * Units that must stop/restart together with `target`: everything in `units` that Requires= or
+ * is PartOf= it, transitively (target itself excluded), in discovery order. Returns a malloc'd
+ * array of *n_out units (free() it); NULL with *n_out == 0 when there are none or on failure.
  */
-size_t dependency_dependents(Unit *units, size_t count, const Unit *target, Unit **out, size_t cap);
+Unit **dependency_dependents(Unit *units, size_t count, const Unit *target, size_t *n_out);
 
 /* Iterate the individual names in a verb list (splits values on whitespace).
  * Pass *cursor = 0 initially; returns 0 when exhausted. */
