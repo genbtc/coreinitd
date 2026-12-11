@@ -46,7 +46,10 @@ typedef struct {
     char start_limit_interval_sec[32];
 
     // [Service] verbs
-    char exec_reload[1024];
+    UnitStringList exec_start_pre;
+    UnitStringList exec_stop;
+    UnitStringList exec_stop_post;
+    UnitStringList exec_reload;
     char exec_start[1024];
     UnitStringList exec_start_post;
     char notify_access[32];
@@ -61,6 +64,7 @@ typedef struct {
     UnitStringList restart_force_exit_status;
     char restart_sec[32];
     UnitStringList success_exit_status;
+    char timeout_start_sec[32];
     char timeout_stop_sec[32];
     char slice[128];
     int memory_deny_write_execute;

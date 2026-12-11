@@ -27,7 +27,7 @@
 extern char **environ;
 
 static const char *const commands[] = {
-    "start", "stop", "restart", "status",
+    "start", "stop", "restart", "reload", "status",
     "set-environment", "unset-environment", "show-environment",
     NULL
 };
@@ -272,6 +272,33 @@ static int cmd_start_stop_restart(Reply *r, const char *verb, const char *name) 
     return 0;
 }
 
+static int cmd_reload(Reply *r, const char *name) {
+    Unit *u = find_unit(name);
+    if (!u) {
+        say(r, "reload: unit %s not found\n", name);
+        return CONTROL_STATUS_NO_SUCH_UNIT;
+    }
+    if (u->type != UNIT_SERVICE) {
+        say(r, "reload: %s is not a service\n", base_name(u->name));
+        return 1;
+    }
+
+    switch (service_manager_reload(u)) {
+    case 0:
+        say(r, "Reloaded %s\n", base_name(u->name));
+        return 0;
+    case 1:
+        say(r, "reload: %s is not running\n", base_name(u->name));
+        return CONTROL_STATUS_NOT_ACTIVE;
+    case 2:
+        say(r, "reload: %s has no ExecReload= and does not support reload\n", base_name(u->name));
+        return 1;
+    default:
+        say(r, "reload: ExecReload of %s failed (see the daemon log)\n", base_name(u->name));
+        return 1;
+    }
+}
+
 static int cmd_status(Reply *r, int argc, char **argv) {
     char state[200];
     int active = 0;
@@ -374,6 +401,11 @@ static int handle_request(const char *line, Reply *r_out) {
         if (cmd_unit_required(r, verb, argc))
             return 1;
         return cmd_start_stop_restart(r, verb, argv[1]);
+    }
+    if (strcmp(verb, "reload") == 0) {
+        if (cmd_unit_required(r, verb, argc))
+            return 1;
+        return cmd_reload(r, argv[1]);
     }
     if (strcmp(verb, "status") == 0)
         return cmd_status(r, argc, argv);

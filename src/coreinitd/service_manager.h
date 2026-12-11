@@ -21,6 +21,7 @@ typedef struct {
     int restart_count;
     int stopping;
     int restart_after_stop;   /* set by `restart`: spawn again once the old process is reaped */
+    int mark_failed;          /* the unit is being torn down because a start step failed: end as FAILED */
 } ServiceEntry;
 
 int service_manager_start(Unit *unit);
@@ -39,6 +40,11 @@ void service_manager_status(void);
  */
 int service_manager_stop(Unit *unit);
 int service_manager_restart(Unit *unit);
+/*
+ * service_manager_reload: run the ExecReload= commands of a running service.
+ *   0 = reloaded, 1 = not running, 2 = no ExecReload= configured, -1 = a command failed.
+ */
+int service_manager_reload(Unit *unit);
 int service_manager_state_text(const Unit *unit, char *buf, size_t len, int *active);
 void service_manager_stop_all(void);
 

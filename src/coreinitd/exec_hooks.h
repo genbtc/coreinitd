@@ -2,6 +2,7 @@
 #define COREINITD_EXEC_HOOKS_H
 
 #include <stddef.h>
+#include <sys/types.h>
 #include "unit_loader.h"
 
 /*
@@ -46,16 +47,58 @@ int exec_split_words(const char *line, char *storage, size_t storage_len,
 int exec_try_builtin(char **argv, int argc, int *status);
 
 /*
- * Run every ExecStartPost= command of `unit` in order, from the manager.
- *
- * Per command: leading `-` ignores failure; `@ + ! :` prefixes are accepted
- * and ignored; specifiers are expanded; Environment= of the unit applies;
- * builtin environment verbs run in-process; anything else runs via /bin/sh -c
- * and is waited on for at most EXEC_POST_TIMEOUT_SEC seconds, then killed.
- *
- * A failing command (without `-`) is logged. Unlike systemd it does not fail
- * the unit. Returns the number of commands that failed and were not ignored.
+ * Can `command` be executed directly (execvp of its words) instead of through /bin/sh -c?
+ * True when it only uses plain words and quotes: nothing the shell would interpret (`$`, backticks,
+ * backslashes outside single quotes, ; & | < > ( ) * ? [ ] { } ~ # !) outside single quotes, and no
+ * leading VAR=value assignment. Running such commands directly (as systemd does) makes the PID
+ * coreinitd tracks - and passes as $MAINPID - the service itself rather than a wrapper shell.
  */
+int exec_command_is_direct(const char *command);
+
+/*
+ * Replace the current process with `command`: directly when exec_command_is_direct(), otherwise
+ * via /bin/sh -c. Only returns (after logging) if the exec failed; callers then _exit(127).
+ */
+void exec_replace_process(const char *command);
+
+/*
+ * Command prefixes of an Exec*= line, as in systemd.exec(5): any mix of `-` `@` `+` `!` `:`
+ * in front of the command. Only `-` (ignore failure) changes behaviour today; the others are
+ * accepted and ignored (`@` argv[0] override, `+`/`!` privilege levels, `:` no variable
+ * substitution), because commands run through /bin/sh and coreinitd does not drop privileges yet.
+ */
+typedef struct {
+    int ignore_failure;       /* '-' */
+    int unsupported;          /* '@', '+', '!' or ':' was present (accepted, not honoured) */
+} ExecPrefix;
+
+/* Parse the prefixes of `raw`; returns a pointer to the command text after them. */
+const char *exec_parse_prefix(const char *raw, ExecPrefix *prefix);
+
+/* Extra environment for commands run by exec_run_list(); NULL/0 members are not set. */
+typedef struct {
+    pid_t main_pid;             /* $MAINPID (ExecStop=, ExecStopPost=, ExecReload=) */
+    const char *service_result; /* $SERVICE_RESULT: success, exit-code, signal */
+    const char *exit_code;      /* $EXIT_CODE: exited, killed */
+    const char *exit_status;    /* $EXIT_STATUS: exit code or signal name/number */
+} ExecContext;
+
+/*
+ * Run the commands in `list` one after another from the manager (this blocks the event loop
+ * while they run, bounded by `timeout_sec` per command).
+ *
+ * Per command: prefixes are parsed (see ExecPrefix), specifiers are expanded, the unit's
+ * Environment= and `ctx` apply, builtin `systemctl ...-environment` verbs run in-process and
+ * anything else runs via /bin/sh -c in its own process group, which is killed on timeout.
+ * `label` (for example "ExecStartPre") is used in log lines.
+ *
+ * Returns the number of commands that failed and were not ignored by '-'. With
+ * `stop_on_failure` the sequence ends at the first such failure.
+ */
+int exec_run_list(const Unit *unit, const UnitStringList *list, const char *label,
+                  int timeout_sec, int stop_on_failure, const ExecContext *ctx);
+
+/* ExecStartPost= with the historical 10 second per-command limit (or TimeoutStartSec=). */
 #define EXEC_POST_TIMEOUT_SEC 10
 int exec_run_start_post(const Unit *unit);
 

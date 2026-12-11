@@ -34,13 +34,13 @@ int main(void) {
 
     /* Parsed but ignored at runtime. */
     expect_class("After", UNIT_SECTION_UNIT, "After", VERB_CLASS_OK);
+    expect_class("ExecStartPre", UNIT_SECTION_SERVICE, "ExecStartPre", VERB_CLASS_OK);
     expect_class("Type", UNIT_SECTION_SERVICE, "Type", VERB_CLASS_PARSED_ONLY);
     expect_class("SocketMode", UNIT_SECTION_SOCKET, "SocketMode", VERB_CLASS_PARSED_ONLY);
     expect_class("WantedBy", UNIT_SECTION_INSTALL, "WantedBy", VERB_CLASS_PARSED_ONLY);
 
     /* Real systemd verbs not parsed yet, including prefix patterns. */
     expect_class("User", UNIT_SECTION_SERVICE, "User", VERB_CLASS_UNIMPLEMENTED);
-    expect_class("ExecStartPre", UNIT_SECTION_SERVICE, "ExecStartPre", VERB_CLASS_UNIMPLEMENTED);
     expect_class("OnCalendar", UNIT_SECTION_TIMER, "OnCalendar", VERB_CLASS_UNIMPLEMENTED);
     expect_class("Condition prefix", UNIT_SECTION_UNIT, "ConditionPathExists", VERB_CLASS_UNIMPLEMENTED);
     expect_class("Assert prefix", UNIT_SECTION_UNIT, "AssertFileNotEmpty", VERB_CLASS_UNIMPLEMENTED);
@@ -69,6 +69,9 @@ int main(void) {
         { UNIT_SECTION_SERVICE, "AmbientCapabilities" }, { UNIT_SECTION_SERVICE, "BusName" },
         { UNIT_SECTION_SERVICE, "Environment" }, { UNIT_SECTION_SERVICE, "ExecReload" },
         { UNIT_SECTION_SERVICE, "ExecStart" }, { UNIT_SECTION_SERVICE, "ExecStartPost" },
+        { UNIT_SECTION_SERVICE, "ExecStartPre" }, { UNIT_SECTION_SERVICE, "ExecStop" },
+        { UNIT_SECTION_SERVICE, "ExecStopPost" }, { UNIT_SECTION_SERVICE, "TimeoutStartSec" },
+        { UNIT_SECTION_SERVICE, "TimeoutSec" },
         { UNIT_SECTION_SERVICE, "KillMode" }, { UNIT_SECTION_SERVICE, "MemoryDenyWriteExecute" },
         { UNIT_SECTION_SERVICE, "NoNewPrivileges" }, { UNIT_SECTION_SERVICE, "Restart" },
         { UNIT_SECTION_SERVICE, "RestartForceExitStatus" }, { UNIT_SECTION_SERVICE, "RestartSec" },

@@ -106,7 +106,18 @@ static void parse_service_verb(Unit *out, const char *key, const char *val) {
     else if (strcasecmp(key, "Environment") == 0)
         append_value(&out->environment, val);
     else if (strcasecmp(key, "ExecReload") == 0)
-        copy_value(out->exec_reload, sizeof(out->exec_reload), val);
+        append_value(&out->exec_reload, val);
+    else if (strcasecmp(key, "ExecStartPre") == 0)
+        append_value(&out->exec_start_pre, val);
+    else if (strcasecmp(key, "ExecStop") == 0)
+        append_value(&out->exec_stop, val);
+    else if (strcasecmp(key, "ExecStopPost") == 0)
+        append_value(&out->exec_stop_post, val);
+    else if (strcasecmp(key, "TimeoutSec") == 0) {
+        copy_value(out->timeout_start_sec, sizeof(out->timeout_start_sec), val);
+        copy_value(out->timeout_stop_sec, sizeof(out->timeout_stop_sec), val);
+    } else if (strcasecmp(key, "TimeoutStartSec") == 0)
+        copy_value(out->timeout_start_sec, sizeof(out->timeout_start_sec), val);
     else if (strcasecmp(key, "ExecStart") == 0)
         copy_value(out->exec_start, sizeof(out->exec_start), val);
     else if (strcasecmp(key, "ExecStartPost") == 0)

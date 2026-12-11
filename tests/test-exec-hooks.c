@@ -1,6 +1,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
+#include <time.h>
 #include "exec_hooks.h"
 
 static int failures = 0;
@@ -138,6 +140,96 @@ int main(void) {
     expect_str("later child inherits", buf, "/run/user/4242/gnupg/S.gpg-agent.ssh");
 
     expect_int("post null unit", exec_run_start_post(NULL), 0);
+
+    /* --- exec_command_is_direct --- */
+    expect_int("direct plain", exec_command_is_direct("/usr/bin/dunst -verbosity warn"), 1);
+    expect_int("direct quotes", exec_command_is_direct("/bin/sh -c 'trap \"x\" HUP; while :; do sleep 1; done'"), 1);
+    expect_int("direct dq plain", exec_command_is_direct("/bin/echo \"two words\""), 1);
+    expect_int("shell var", exec_command_is_direct("/bin/echo $HOME"), 0);
+    expect_int("shell var in dq", exec_command_is_direct("/bin/echo \"$HOME\""), 0);
+    expect_int("shell semicolon", exec_command_is_direct("/bin/true; /bin/false"), 0);
+    expect_int("shell redirect", exec_command_is_direct("/bin/true > /dev/null"), 0);
+    expect_int("shell pipe", exec_command_is_direct("/bin/true | cat"), 0);
+    expect_int("shell glob", exec_command_is_direct("/bin/ls *.c"), 0);
+    expect_int("shell assignment", exec_command_is_direct("FOO=1 /bin/true"), 0);
+    expect_int("shell backslash", exec_command_is_direct("/bin/echo a\\ b"), 0);
+    expect_int("unterminated quote", exec_command_is_direct("/bin/echo 'oops"), 0);
+    expect_int("direct null", exec_command_is_direct(NULL), 0);
+
+    /* --- exec_parse_prefix --- */
+    {
+        ExecPrefix px;
+        const char *rest = exec_parse_prefix("  -@+ /bin/true  x", &px);
+        expect_str("prefix rest", rest, "/bin/true  x");
+        expect_int("prefix ignore_failure", px.ignore_failure, 1);
+        expect_int("prefix unsupported", px.unsupported, 1);
+        rest = exec_parse_prefix("/bin/true", &px);
+        expect_str("no prefix rest", rest, "/bin/true");
+        expect_int("no prefix ignore", px.ignore_failure, 0);
+        expect_int("no prefix unsupported", px.unsupported, 0);
+        rest = exec_parse_prefix("-", &px);
+        expect_str("prefix only", rest, "");
+    }
+
+    /* --- exec_run_list: order, stop_on_failure, context env, timeout --- */
+    {
+        char tmpl[] = "/tmp/coreinitd-execlist.XXXXXX";
+        int fd = mkstemp(tmpl);
+        if (fd < 0) { perror("mkstemp"); return 77; }
+        close(fd);
+
+        Unit lu;
+        memset(&lu, 0, sizeof(lu));
+        snprintf(lu.name, sizeof(lu.name), "%s", "/etc/units/list.service");
+        UnitStringList list;
+        memset(&list, 0, sizeof(list));
+        char cmd[512];
+
+        snprintf(cmd, sizeof(cmd), "/bin/sh -c 'echo one >> %s'", tmpl);
+        snprintf(list.values[list.count++], UNIT_VALUE_LEN, "%s", cmd);
+        snprintf(list.values[list.count++], UNIT_VALUE_LEN, "%s", "/bin/sh -c 'exit 4'");
+        snprintf(cmd, sizeof(cmd), "/bin/sh -c 'echo three >> %s'", tmpl);
+        snprintf(list.values[list.count++], UNIT_VALUE_LEN, "%s", cmd);
+
+        expect_int("list continues past failure", exec_run_list(&lu, &list, "ExecTest", 5, 0, NULL), 1);
+        expect_int("list stops at failure", exec_run_list(&lu, &list, "ExecTest", 5, 1, NULL), 1);
+
+        FILE *f = fopen(tmpl, "r");
+        char got[256] = "";
+        size_t n = f ? fread(got, 1, sizeof(got) - 1, f) : 0;
+        got[n] = '\0';
+        if (f) fclose(f);
+        /* run 1: one, three; run 2 (stop_on_failure): one only */
+        expect_str("list output order", got, "one\nthree\none\n");
+
+        /* $MAINPID and the stop-post variables reach the command */
+        memset(&list, 0, sizeof(list));
+        snprintf(cmd, sizeof(cmd), "/bin/sh -c 'printf \"%%s %%s %%s %%s\" \"$MAINPID\" \"$SERVICE_RESULT\" \"$EXIT_CODE\" \"$EXIT_STATUS\" > %s'", tmpl);
+        snprintf(list.values[list.count++], UNIT_VALUE_LEN, "%s", cmd);
+        ExecContext ctx = { .main_pid = 4321, .service_result = "exit-code", .exit_code = "exited", .exit_status = "7" };
+        expect_int("ctx run", exec_run_list(&lu, &list, "ExecTest", 5, 0, &ctx), 0);
+        f = fopen(tmpl, "r");
+        n = f ? fread(got, 1, sizeof(got) - 1, f) : 0;
+        got[n] = '\0';
+        if (f) fclose(f);
+        expect_str("ctx env", got, "4321 exit-code exited 7");
+
+        /* A command over its timeout fails, and its whole process group is killed. */
+        memset(&list, 0, sizeof(list));
+        snprintf(list.values[list.count++], UNIT_VALUE_LEN, "%s", "/bin/sh -c 'sleep 30 & wait'");
+        time_t t0 = time(NULL);
+        expect_int("timeout fails", exec_run_list(&lu, &list, "ExecTest", 1, 0, NULL), 1);
+        if (time(NULL) - t0 > 4) { fprintf(stderr, "timeout took too long\n"); failures++; }
+
+        /* '-' hides a timeout/failure; empty and NULL inputs are no-ops */
+        memset(&list, 0, sizeof(list));
+        snprintf(list.values[list.count++], UNIT_VALUE_LEN, "%s", "-/bin/false");
+        expect_int("ignored failure", exec_run_list(&lu, &list, "ExecTest", 5, 1, NULL), 0);
+        expect_int("null list", exec_run_list(&lu, NULL, "ExecTest", 5, 0, NULL), 0);
+        expect_int("null unit", exec_run_list(NULL, &list, "ExecTest", 5, 0, NULL), 0);
+
+        unlink(tmpl);
+    }
 
     if (failures) {
         fprintf(stderr, "%d failure(s)\n", failures);
