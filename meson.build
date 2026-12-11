@@ -1,5 +1,5 @@
 project('coreinitd', 'c',
-  version : '0.18',
+  version : '0.19',
   default_options : ['warning_level=2', 'c_std=gnu11'])
 
 # Single source of truth for the version printed by `coreinitd --version`.
@@ -202,3 +202,10 @@ unit_limits_test = executable('test-unit-limits',
   include_directories: include_directories('src/coreinitd'))
 
 test('unit-limits', unit_limits_test)
+
+test('exec-runner',
+  find_program('tests/test-exec-runner.sh'),
+  env: {'COREINITD_BIN': coreinitd.full_path()},
+  workdir: meson.project_source_root(),
+  timeout: 90,
+  depends: coreinitd)

@@ -89,6 +89,7 @@ static void print_help(const char *argv0) {
     printf("  start UNIT                 Start a service\n");
     printf("  stop UNIT                  Stop a service (SIGTERM, then SIGKILL after TimeoutStopSec=)\n");
     printf("  restart UNIT               Stop and start a service\n");
+    printf("  reload UNIT                Run the service's ExecReload= commands\n");
     printf("  status [UNIT]              Show one unit, or a table of all units\n");
     printf("  set-environment VAR=VALUE...   Set variables in the manager environment\n");
     printf("  unset-environment VAR...       Remove variables from the manager environment\n");
@@ -256,6 +257,8 @@ static int print_unit_details(const char *needle) {
         print_string_list("Documentation", &u->documentation);
         print_string_list("PartOf", &u->part_of);
         print_string_list("Requires", &u->requires);
+        print_string_list("Wants", &u->wants);
+        print_string_list("Before", &u->before);
         if (u->start_limit_burst > 0)
             printf("StartLimitBurst=%d\n", u->start_limit_burst);
         print_string_field("StartLimitIntervalSec", u->start_limit_interval_sec);
@@ -265,9 +268,12 @@ static int print_unit_details(const char *needle) {
             print_string_list("AmbientCapabilities", &u->ambient_capabilities);
             print_string_field("BusName", u->bus_name);
             print_string_list("Environment", &u->environment);
-            print_string_field("ExecReload", u->exec_reload);
+            print_string_list("ExecReload", &u->exec_reload);
             print_string_field("ExecStart", u->exec_start);
             print_string_list("ExecStartPost", &u->exec_start_post);
+            print_string_list("ExecStartPre", &u->exec_start_pre);
+            print_string_list("ExecStop", &u->exec_stop);
+            print_string_list("ExecStopPost", &u->exec_stop_post);
             print_string_field("KillMode", u->kill_mode);
             print_bool_field("MemoryDenyWriteExecute", u->memory_deny_write_execute_set, u->memory_deny_write_execute);
             print_bool_field("NoNewPrivileges", u->no_new_privileges_set, u->no_new_privileges);

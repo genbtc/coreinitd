@@ -141,7 +141,7 @@ int main() {
         expect_str("AmbientCapabilities", verbs.ambient_capabilities.values[0], "CAP_CHOWN CAP_FOWNER") ||
         expect_str("BusName", verbs.bus_name, "org.example.Verb") ||
         expect_str("Environment", verbs.environment.values[0], "FOO=bar") ||
-        expect_str("ExecReload", verbs.exec_reload, "/bin/true reload") ||
+        expect_str("ExecReload", verbs.exec_reload.values[0], "/bin/true reload") ||
         expect_str("ExecStart", verbs.exec_start, "/bin/true") ||
         expect_str("ExecStartPost", verbs.exec_start_post.values[0], "-/bin/true post") ||
         expect_str("KillMode", verbs.kill_mode, "process") ||

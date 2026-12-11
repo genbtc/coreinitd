@@ -28,7 +28,7 @@ show=$("$BIN" --unit-dir "$MAIN_DIR" --drop-in "$DROPIN_DIR" --show-unit dropin-
 printf '%s\n' "$show" | grep -q "PartOf\[0\]=graphical-session.target"
 printf '%s\n' "$show" | grep -q "BusName=org.example.Dropin"
 printf '%s\n' "$show" | grep -q "ExecStart=/bin/true"
-printf '%s\n' "$show" | grep -q "ExecReload=/bin/true reload"
+printf '%s\n' "$show" | grep -q "ExecReload\[0\]=/bin/true reload"
 printf '%s\n' "$show" | grep -q "Slice=session.slice"
 if printf '%s\n' "$show" | grep -q "^Socket="; then
     echo "show-unit printed a missing Socket field" >&2

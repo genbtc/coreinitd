@@ -4,12 +4,12 @@ Status of the project lives in `README.md` ("Current Status"); `design.md` descr
 built. This file is the plan for what comes next, in the order we intend to do it. Each item is
 meant to be one reviewable PR with tests and a version bump.
 
-## Where we are (0.18)
+## Where we are (0.19)
 
 Done: unit loading with continuation lines and bounded reads; `Environment=`/specifiers;
 `ExecStartPost=` with in-daemon `systemctl set-environment`; start/stop/restart/status over a control
 socket; process-group supervision with SIGKILL escalation; restart policies and start limits;
-dependency ordering (`After=`, `Before=`, `Requires=`, `Wants=`, `PartOf=`) with a heap-based graph;
+dependency ordering (`After=`, `Before=`, `Requires=`, `Wants=`, `PartOf=`) with a heap-based graph; the Exec* runner (`ExecStartPre/Post`, `ExecStop`, `ExecStopPost`, `ExecReload`, prefixes, direct exec);
 verbose warnings for every unhandled verb.
 
 ## The four blockers for daily use
@@ -17,27 +17,19 @@ verbose warnings for every unhandled verb.
 Dependencies between them decide the order:
 
 ```
- 3 Exec* runner ──► 1 readiness + job engine ──► 4 targets
+ 3 Exec* runner (done) ──► 1 readiness + job engine ──► 4 targets
                               2 socket FD passing (independent; needs the spawn path from 3)
 ```
 
-### 3. `ExecStartPre=`, `ExecStop=`, `ExecReload=`, `ExecStopPost=` and command prefixes (do first)
+### 3. Exec* runner - DONE (0.19)
 
-Why first: it replaces the single `sh -c` spawn in `service_manager.c` with a reusable command
-runner that items 1 and 2 both need (readiness for `Type=oneshot`, FD passing in the child setup).
-
-- New module `exec_command.c`: parse a command line into `{prefix flags, argv}`. Prefixes: `-`
-  (ignore failure), `@` (argv[0] override), `+`/`!` (privileges; parse, warn, treat as plain), `:`
-  (no env expansion). Keep `/bin/sh -c` only as an explicit fallback for lines using shell syntax
-  until argv parsing covers quoting; this also addresses the CWE-78 row in the risk register.
-- Make `ExecStartPre`, `ExecStop`, `ExecStopPost`, `ExecReload` lists (`UnitStringList`, like
-  `ExecStartPost` today) and run them as an event-loop driven *sequence*: next command starts when the
-  previous exits, each bounded by a timeout (`TimeoutStartSec=`/`TimeoutStopSec=`).
-- Semantics: a failing `ExecStartPre` (without `-`) aborts the start and marks the unit failed;
-  `ExecStop` runs before the SIGTERM and replaces it when present; `ExecReload` backs a new
-  `coreinitd reload X`; a failing `ExecStartPost` fails the unit.
-- Tests: ordering/abort of Pre commands, prefix handling, ExecStop-before-kill, reload, timeouts.
-- Update `unit_verbs.c` (move the verbs to implemented) and the drift test.
+Implemented in `exec_hooks.c` (not a separate module): `ExecStartPre=`, `ExecStartPost=`, `ExecStop=`,
+`ExecStopPost=`, `ExecReload=` as lists with `-` handling, `$MAINPID`/`$SERVICE_RESULT`/`$EXIT_CODE`/
+`$EXIT_STATUS`, `TimeoutStartSec=`/`TimeoutSec=`, `coreinitd reload`, `-ExecStart=`, direct `execvp` for
+plain commands, and a clean signal mask in children. Left for later: the commands run synchronously
+(blocking the manager) until the job engine in item 1 exists; `@ + ! :` prefixes are accepted but not
+honoured; socket units' `ExecStartPre=`/`ExecStopPost=`; failed `ExecStartPre=` does not yet trigger
+`Restart=`.
 
 ### 1. Readiness (`Type=`) and an asynchronous job engine
 

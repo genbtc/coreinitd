@@ -205,8 +205,114 @@ static void sleep_ms(long ms) {
     nanosleep(&ts, NULL);
 }
 
-/* Run `command` through /bin/sh and wait up to the timeout. 0 on exit status 0. */
-static int run_shell_command(const Unit *unit, const char *command) {
+const char *exec_parse_prefix(const char *raw, ExecPrefix *prefix) {
+    ExecPrefix none = { 0, 0 };
+    if (prefix)
+        *prefix = none;
+    if (!raw)
+        return "";
+
+    while (isspace((unsigned char)*raw))
+        raw++;
+
+    for (; *raw && strchr("-@+!:", *raw); raw++) {
+        if (!prefix)
+            continue;
+        if (*raw == '-')
+            prefix->ignore_failure = 1;
+        else
+            prefix->unsupported = 1;
+    }
+
+    while (isspace((unsigned char)*raw))
+        raw++;
+    return raw;
+}
+
+int exec_command_is_direct(const char *command) {
+    if (!command)
+        return 0;
+
+    const char *p = command;
+    while (isspace((unsigned char)*p))
+        p++;
+
+    /* A leading NAME=value word is a shell environment assignment. */
+    for (const char *w = p; *w && !isspace((unsigned char)*w); w++) {
+        if (*w == '=')
+            return 0;
+        if (*w == '/' || *w == '\'' || *w == '"')
+            break;
+    }
+
+    char quote = 0;
+    for (; *p; p++) {
+        if (quote == '\'') {
+            if (*p == '\'')
+                quote = 0;
+            else if (*p == '\\')
+                return 0;       /* the word splitter and sh disagree on backslashes; let sh decide */
+            continue;
+        }
+        if (quote == '"') {
+            if (*p == '"')
+                quote = 0;
+            else if (*p == '$' || *p == '`' || *p == '\\')
+                return 0;
+            continue;
+        }
+        if (*p == '\'' || *p == '"') {
+            quote = *p;
+            continue;
+        }
+        if (strchr(";&|<>()*?[]{}~#!$`\\\n", *p))
+            return 0;
+    }
+    return quote == 0;
+}
+
+void exec_replace_process(const char *command) {
+    /* The manager blocks SIGCHLD/SIGINT/SIGTERM for its signalfd-style event loop, and a blocked
+     * mask survives exec: without this a service would never see SIGTERM. */
+    sigset_t none;
+    sigemptyset(&none);
+    sigprocmask(SIG_SETMASK, &none, NULL);
+
+    if (exec_command_is_direct(command)) {
+        char storage[UNIT_VALUE_LEN * 4];
+        char *argv[EXEC_MAX_WORDS + 1];
+        int argc = exec_split_words(command, storage, sizeof(storage), argv, EXEC_MAX_WORDS);
+        if (argc > 0) {
+            argv[argc] = NULL;
+            execvp(argv[0], argv);
+            perror("[exec_hooks] exec");
+            return;
+        }
+    }
+
+    execl("/bin/sh", "sh", "-c", command, (char *)NULL);
+    perror("[exec_hooks] exec /bin/sh");
+}
+
+static void set_ctx_env(const ExecContext *ctx) {
+    if (!ctx)
+        return;
+    if (ctx->main_pid > 0) {
+        char buf[32];
+        snprintf(buf, sizeof(buf), "%d", (int)ctx->main_pid);
+        setenv("MAINPID", buf, 1);
+    }
+    if (ctx->service_result)
+        setenv("SERVICE_RESULT", ctx->service_result, 1);
+    if (ctx->exit_code)
+        setenv("EXIT_CODE", ctx->exit_code, 1);
+    if (ctx->exit_status)
+        setenv("EXIT_STATUS", ctx->exit_status, 1);
+}
+
+/* Run `command` through /bin/sh and wait up to timeout_sec. 0 on exit status 0. */
+static int run_shell_command(const Unit *unit, const char *command, const char *label,
+                             int timeout_sec, const ExecContext *ctx) {
     pid_t pid = fork();
     if (pid < 0) {
         perror("[exec_hooks] fork");
@@ -214,15 +320,18 @@ static int run_shell_command(const Unit *unit, const char *command) {
     }
 
     if (pid == 0) {
+        setpgid(0, 0);               /* own group, so a timeout can kill helpers it spawned */
         apply_unit_environment(unit);
-        execl("/bin/sh", "sh", "-c", command, (char *)NULL);
-        perror("[exec_hooks] exec");
+        set_ctx_env(ctx);
+        exec_replace_process(command);
         _exit(127);
     }
 
+    setpgid(pid, pid);
+
     int status = 0;
     long waited_ms = 0;
-    const long limit_ms = (long)EXEC_POST_TIMEOUT_SEC * 1000L;
+    const long limit_ms = (timeout_sec > 0 ? (long)timeout_sec : 1L) * 1000L;
 
     for (;;) {
         pid_t r = waitpid(pid, &status, WNOHANG);
@@ -235,10 +344,12 @@ static int run_shell_command(const Unit *unit, const char *command) {
         }
 
         if (waited_ms >= limit_ms) {
-            fprintf(stderr, "[exec_hooks] ExecStartPost timed out after %ds, killing PID %d\n",
-                    EXEC_POST_TIMEOUT_SEC, (int)pid);
-            kill(pid, SIGKILL);
-            waitpid(pid, &status, 0);
+            fprintf(stderr, "[exec_hooks] %s timed out after %ds, killing PID %d\n",
+                    label, timeout_sec, (int)pid);
+            if (kill(-pid, SIGKILL) < 0)
+                kill(pid, SIGKILL);
+            while (waitpid(pid, &status, 0) < 0 && errno == EINTR)
+                ;
             return -1;
         }
 
@@ -250,46 +361,47 @@ static int run_shell_command(const Unit *unit, const char *command) {
         return 0;
 
     if (WIFEXITED(status))
-        fprintf(stderr, "[exec_hooks] ExecStartPost exited with status %d\n", WEXITSTATUS(status));
+        fprintf(stderr, "[exec_hooks] %s exited with status %d\n", label, WEXITSTATUS(status));
     else if (WIFSIGNALED(status))
-        fprintf(stderr, "[exec_hooks] ExecStartPost killed by signal %d\n", WTERMSIG(status));
+        fprintf(stderr, "[exec_hooks] %s killed by signal %d\n", label, WTERMSIG(status));
 
     return -1;
 }
 
-int exec_run_start_post(const Unit *unit) {
-    if (!unit)
+int exec_run_list(const Unit *unit, const UnitStringList *list, const char *label,
+                  int timeout_sec, int stop_on_failure, const ExecContext *ctx) {
+    if (!unit || !list || !label)
         return 0;
 
     int failures = 0;
-    size_t count = unit->exec_start_post.count;
-    if (count > UNIT_LIST_MAX)
-        count = UNIT_LIST_MAX;
+    size_t count = list->count < UNIT_LIST_MAX ? list->count : UNIT_LIST_MAX;
 
     for (size_t i = 0; i < count; i++) {
-        const char *raw = unit->exec_start_post.values[i];
-        int ignore_failure = 0;
-
-        while (isspace((unsigned char)*raw))
-            raw++;
-
-        for (; *raw && strchr("-@+!:", *raw); raw++) {
-            if (*raw == '-')
-                ignore_failure = 1;
+        if (!memchr(list->values[i], '\0', UNIT_VALUE_LEN)) {
+            fprintf(stderr, "[exec_hooks] Ignoring unterminated %s entry %zu of %s\n", label, i, unit->name);
+            failures++;
+            if (stop_on_failure)
+                break;
+            continue;
         }
 
+        ExecPrefix prefix;
+        const char *raw = exec_parse_prefix(list->values[i], &prefix);
         if (!*raw)
             continue;
 
         char command[UNIT_VALUE_LEN * 4];
         if (expand_specifiers(raw, command, sizeof(command), unit->name) != 0) {
-            fprintf(stderr, "[exec_hooks] Cannot expand specifiers in ExecStartPost of %s\n", unit->name);
-            if (!ignore_failure)
+            fprintf(stderr, "[exec_hooks] Cannot expand specifiers in %s of %s\n", label, unit->name);
+            if (!prefix.ignore_failure) {
                 failures++;
+                if (stop_on_failure)
+                    break;
+            }
             continue;
         }
 
-        fprintf(stderr, "[exec_hooks] %s ExecStartPost: %s\n", unit->name, command);
+        fprintf(stderr, "[exec_hooks] %s %s: %s\n", unit->name, label, command);
 
         char storage[UNIT_VALUE_LEN * 4];
         char *argv[EXEC_MAX_WORDS];
@@ -300,16 +412,24 @@ int exec_run_start_post(const Unit *unit) {
         if (argc > 0 && exec_try_builtin(argv, argc, &status))
             rc = status;
         else
-            rc = run_shell_command(unit, command);
+            rc = run_shell_command(unit, command, label, timeout_sec, ctx);
 
         if (rc != 0) {
-            if (ignore_failure) {
-                fprintf(stderr, "[exec_hooks] Ignoring failure of ExecStartPost (prefix '-')\n");
+            if (prefix.ignore_failure) {
+                fprintf(stderr, "[exec_hooks] Ignoring failure of %s (prefix '-')\n", label);
             } else {
                 failures++;
+                if (stop_on_failure)
+                    break;
             }
         }
     }
 
     return failures;
+}
+
+int exec_run_start_post(const Unit *unit) {
+    if (!unit)
+        return 0;
+    return exec_run_list(unit, &unit->exec_start_post, "ExecStartPost", EXEC_POST_TIMEOUT_SEC, 0, NULL);
 }

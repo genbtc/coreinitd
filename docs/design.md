@@ -34,7 +34,7 @@ follows after `TimeoutStopSec=`. `SIGCHLD` is reaped on the event loop.
 | `timerd.c` | `OnBootSec=` / `OnUnitActiveSec=` timers on the main loop. |
 | `control.c` | Control socket server (`SO_PEERCRED`, mode 0600) and client for the CLI verbs. |
 | `spawn_env.c` | `Environment=` and `%` specifier expansion. |
-| `exec_hooks.c` | `ExecStartPost=` and the in-daemon `systemctl set-environment` handling (manager environment). |
+| `exec_hooks.c` | Exec* command runner (`ExecStartPre/Post`, `ExecStop`, `ExecStopPost`, `ExecReload`: prefixes, timeouts, `$MAINPID` etc., direct exec vs `/bin/sh -c`) and the in-daemon `systemctl set-environment` handling (manager environment). |
 | `event_loop.c` | `sd-event` wrapper and signal handling. |
 
 ## Unit lifecycle
