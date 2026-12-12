@@ -16,6 +16,7 @@
 
 #include "exec_hooks.h"
 #include "service_manager.h"
+#include "job.h"
 #include "socket_activation.h"
 
 #define CONTROL_REQUEST_MAX 2048
@@ -217,6 +218,99 @@ static int cmd_unit_required(Reply *r, const char *verb, int argc) {
     return 1;
 }
 
+/*
+ * Start/stop/restart/reload run as jobs and can take a while (readiness, ExecStop=, timeouts).
+ * The reply is therefore deferred: the connection stays open and the client gets its answer when
+ * the job finishes. If the job already finished while the request was being handled (or there
+ * is no connection, as in unit tests) the reply is produced immediately.
+ */
+#define CONTROL_STATUS_DEFERRED (-1000)
+
+struct Connection;
+
+typedef struct Deferred {
+    struct Connection *conn;     /* NULL: the client went away (or no connection) */
+    int in_handler;
+    int completed;
+    int ok;
+    char verb[16];
+    Unit *unit;
+} Deferred;
+
+static struct Connection *current_conn = NULL;
+
+/* Compose the final text/exit code of a finished job. */
+static int deferred_reply(const Deferred *d, Reply *r) {
+    char state[160];
+    int active = 0;
+    const char *name = base_name(d->unit->name);
+    service_manager_state_text(d->unit, state, sizeof(state), &active);
+
+    if (strcmp(d->verb, "reload") == 0) {
+        if (d->ok) { say(r, "Reloaded %s\n", name); return 0; }
+        say(r, "reload: ExecReload of %s failed (see the daemon log)\n", name);
+        return 1;
+    }
+    if (strcmp(d->verb, "stop") == 0) {
+        if (d->ok) { say(r, "Stopped %s: %s\n", name, state); return 0; }
+        say(r, "stop: failed to stop %s (see the daemon log)\n", name);
+        return 1;
+    }
+    if (strcmp(d->verb, "restart") == 0) {
+        if (d->ok) { say(r, "Restarted %s: %s\n", name, state); return 0; }
+        say(r, "restart: failed to restart %s (see the daemon log)\n", name);
+        return 1;
+    }
+    if (d->ok) { say(r, "Started %s: %s\n", name, state); return 0; }
+    say(r, "start: failed to start %s: %s (see the daemon log)\n", name, state);
+    return 1;
+}
+
+static void connection_deferred_done(struct Connection *c, Deferred *d);
+
+static void deferred_finished(Deferred *d, int ok) {
+    d->completed = 1;
+    d->ok = ok;
+    if (d->in_handler)
+        return;                       /* the handler will pick the result up */
+    if (d->conn)
+        connection_deferred_done(d->conn, d);   /* sends the reply; frees d */
+    else
+        free(d);
+}
+
+static void on_job_done(int ok, void *ud) { deferred_finished(ud, ok); }
+static void on_reload_done(Unit *unit, int rc, void *ud) { (void)unit; deferred_finished(ud, rc == 0); }
+
+/* After starting an operation: answer now if it finished, otherwise defer the reply. */
+static int deferred_settle(Reply *r, Deferred *d) {
+    d->in_handler = 0;
+    if (d->completed) {
+        int code = deferred_reply(d, r);
+        free(d);
+        return code;
+    }
+    if (current_conn) {
+        return CONTROL_STATUS_DEFERRED;
+    }
+    /* No connection to answer on (direct calls): let it finish in the background. */
+    d->conn = NULL;
+    say(r, "%s of %s queued\n", d->verb, base_name(d->unit->name));
+    return 0;
+}
+
+static Deferred *pending_deferred = NULL;   /* handed from a handler to on_connection_readable */
+
+static Deferred *deferred_new(const char *verb, Unit *u) {
+    Deferred *d = calloc(1, sizeof(*d));
+    if (!d)
+        return NULL;
+    d->in_handler = 1;
+    snprintf(d->verb, sizeof(d->verb), "%s", verb);
+    d->unit = u;
+    return d;
+}
+
 static int cmd_start_stop_restart(Reply *r, const char *verb, const char *name) {
     Unit *u = find_unit(name);
     if (!u) {
@@ -240,36 +334,37 @@ static int cmd_start_stop_restart(Reply *r, const char *verb, const char *name) 
             say(r, "%s is already running: %s\n", base_name(u->name), state);
             return 0;
         }
-
-        if (service_manager_start_unit(u) != 0) {
-            say(r, "start: failed to start %s (see the daemon log)\n", base_name(u->name));
-            return 1;
-        }
-
-        service_manager_state_text(u, state, sizeof(state), &active);
-        say(r, "Started %s: %s\n", base_name(u->name), state);
-        return 0;
-    }
-
-    if (strcmp(verb, "stop") == 0) {
-        int rc = service_manager_stop_unit(u);
-        if (rc == 1) {
+    } else if (strcmp(verb, "stop") == 0) {
+        if (!service_manager_is_busy(u)) {
             say(r, "%s is not running\n", base_name(u->name));
             return 0;
         }
-        service_manager_state_text(u, state, sizeof(state), &active);
-        say(r, "Stopping %s: %s\n", base_name(u->name), state);
-        return 0;
     }
 
-    /* restart */
-    if (service_manager_restart_unit(u) != 0) {
-        say(r, "restart: failed to restart %s (see the daemon log)\n", base_name(u->name));
+    Deferred *d = deferred_new(verb, u);
+    if (!d) {
+        say(r, "%s: out of memory\n", verb);
         return 1;
     }
-    service_manager_state_text(u, state, sizeof(state), &active);
-    say(r, "Restarting %s: %s\n", base_name(u->name), state);
-    return 0;
+
+    int rc;
+    if (strcmp(verb, "start") == 0)
+        rc = job_start(&u, 1, on_job_done, d);
+    else if (strcmp(verb, "stop") == 0)
+        rc = job_stop(u, on_job_done, d);
+    else
+        rc = job_restart(u, on_job_done, d);
+
+    if (rc < 0) {
+        free(d);
+        say(r, "%s: failed to %s %s (see the daemon log)\n", verb, verb, base_name(u->name));
+        return 1;
+    }
+
+    int code = deferred_settle(r, d);
+    if (code == CONTROL_STATUS_DEFERRED)
+        pending_deferred = d;
+    return code;
 }
 
 static int cmd_reload(Reply *r, const char *name) {
@@ -283,17 +378,29 @@ static int cmd_reload(Reply *r, const char *name) {
         return 1;
     }
 
-    switch (service_manager_reload(u)) {
-    case 0:
-        say(r, "Reloaded %s\n", base_name(u->name));
-        return 0;
+    Deferred *d = deferred_new("reload", u);
+    if (!d) {
+        say(r, "reload: out of memory\n");
+        return 1;
+    }
+
+    switch (service_manager_reload(u, on_reload_done, d)) {
+    case 0: {
+        int code = deferred_settle(r, d);
+        if (code == CONTROL_STATUS_DEFERRED)
+            pending_deferred = d;
+        return code;
+    }
     case 1:
+        free(d);
         say(r, "reload: %s is not running\n", base_name(u->name));
         return CONTROL_STATUS_NOT_ACTIVE;
     case 2:
+        free(d);
         say(r, "reload: %s has no ExecReload= and does not support reload\n", base_name(u->name));
         return 1;
     default:
+        free(d);
         say(r, "reload: ExecReload of %s failed (see the daemon log)\n", base_name(u->name));
         return 1;
     }
@@ -427,6 +534,7 @@ typedef struct Connection {
     char buf[CONTROL_REQUEST_MAX];
     size_t len;
     sd_event_source *source;
+    Deferred *deferred;          /* request whose reply is still pending */
 } Connection;
 
 static int listen_fd = -1;
@@ -436,6 +544,8 @@ static int owns_socket = 0;
 static int connection_count = 0;
 
 static void close_connection(Connection *c) {
+    if (c->deferred)
+        c->deferred->conn = NULL;    /* the job callback frees it when it finishes */
     if (c->source)
         sd_event_source_unref(c->source);
     if (c->fd >= 0)
@@ -478,10 +588,36 @@ static void send_reply(int fd, int code, const char *text) {
         send_all(fd, text, strlen(text));
 }
 
+static void connection_deferred_done(struct Connection *conn, Deferred *d) {
+    Connection *c = conn;
+    char *reply = malloc(CONTROL_REPLY_MAX);
+    c->deferred = NULL;
+    if (reply) {
+        Reply r = { reply, CONTROL_REPLY_MAX, 0, 0 };
+        reply[0] = '\0';
+        int code = deferred_reply(d, &r);
+        finish_reply(&r);
+        send_reply(c->fd, code, reply);
+        free(reply);
+    } else {
+        send_reply(c->fd, 1, "out of memory\n");
+    }
+    free(d);
+    close_connection(c);
+}
+
 static int on_connection_readable(sd_event_source *s, int fd, uint32_t revents, void *userdata) {
     (void)s;
     (void)revents;
     Connection *c = userdata;
+
+    if (c->deferred) {                     /* waiting for a job: only watch for the client leaving */
+        char scratch[64];
+        ssize_t k = recv(fd, scratch, sizeof(scratch), 0);
+        if (k == 0 || (k < 0 && errno != EAGAIN && errno != EINTR))
+            close_connection(c);
+        return 0;
+    }
 
     ssize_t n = recv(fd, c->buf + c->len, sizeof(c->buf) - c->len - 1, 0);
     if (n < 0) {
@@ -517,9 +653,20 @@ static int on_connection_readable(sd_event_source *s, int fd, uint32_t revents, 
     }
 
     fprintf(stderr, "[control] Request: %s\n", c->buf);
+    current_conn = c;
+    pending_deferred = NULL;
     int code = control_handle_request(c->buf, reply, CONTROL_REPLY_MAX);
-    send_reply(fd, code, reply);
+    current_conn = NULL;
 
+    if (code == CONTROL_STATUS_DEFERRED && pending_deferred) {
+        free(reply);
+        c->deferred = pending_deferred;
+        pending_deferred->conn = c;
+        pending_deferred = NULL;
+        return 0;                          /* the reply is sent when the job finishes */
+    }
+
+    send_reply(fd, code, reply);
     free(reply);
     close_connection(c);
     return 0;
@@ -734,7 +881,10 @@ int control_client(const char *override, int argc, char **argv) {
         return 1;
     }
 
-    struct timeval tv = { 10, 0 };
+    /* start/stop/restart/reload are answered when the job finishes: wait as long as it takes. */
+    int long_verb = argc > 0 && (strcmp(argv[0], "start") == 0 || strcmp(argv[0], "stop") == 0 ||
+                                 strcmp(argv[0], "restart") == 0 || strcmp(argv[0], "reload") == 0);
+    struct timeval tv = { long_verb ? 0 : 10, 0 };
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
     struct sockaddr_un addr;

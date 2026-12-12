@@ -40,18 +40,26 @@ follows after `TimeoutStopSec=`. `SIGCHLD` is reaped on the event loop.
 ## Unit lifecycle
 
 1. `main` loads every unit in the unit directory (plus drop-ins) into a table.
-2. Services without a `Socket=` link are *roots*. `service_manager_start_units()` asks
-   `dependency.c` for a plan: the roots plus everything they pull in through `Requires=`/`Wants=`,
-   ordered by `After=`/`Before=`. Units are spawned in that order; a missing or failed `Requires=`
-   fails the dependent, a missing `Wants=` only warns.
-3. Sockets and timers are armed afterwards; when they fire, the service goes through the same
-   dependency-aware start path.
-4. `coreinitd stop X` stops X's dependents (anything `Requires=`/`PartOf=` it) first; `restart`
-   restarts those that are running.
-5. Shutdown stops services in reverse dependency order, level by level, waiting for each level.
+2. Services without a `Socket=` link are *roots*. `job_start()` (`job.c`) asks `dependency.c` for a
+   plan: the roots plus everything they pull in through `Requires=`/`Wants=`, ordered by
+   `After=`/`Before=`. A unit is started only once every unit ordered before it has finished
+   starting (is *ready*) or failed; independent units start in parallel. A missing or failed
+   `Requires=` fails the dependent, a missing `Wants=` only warns.
+3. Sockets and timers are armed afterwards; when they fire, the service goes through the same job path.
+4. `coreinitd stop X` is a stop job: X's running dependents (anything `Requires=`/`PartOf=` it)
+   stop first and X is signalled only after they have exited; `restart` is stop + start of those.
+5. Shutdown (SIGTERM/SIGINT/`--run-for-sec`) is one stop job over all services while the event
+   loop keeps running, then the loop exits. A second signal forces the exit.
 
-Ordering is **spawn order only**: `Type=simple` has no readiness signal, so `After=` does not wait
-for a service to be ready. Closing that gap is the first item in `plan.md`.
+Each service is a state machine in `service_manager.c` (`ServicePhase`): start = `ExecStartPre=`
+sequence → fork → readiness → `ExecStartPost=` → active; stop = `ExecStop=` → SIGTERM → SIGKILL after
+`TimeoutStopSec=` → `ExecStopPost=`. Exec* sequences (`exec_seq.c`) are driven by the event loop and
+never block it. The state machine reports `STARTED`/`START_FAILED`/`STOPPED` events to the job
+engine; control-socket `start|stop|restart|reload` keep the connection open until their job ends.
+
+Readiness by `Type=`: `simple`/`idle` ready right after the fork; `exec` after a successful
+`execve` (CLOEXEC pipe); `oneshot` when the process exits 0 (`RemainAfterExit=` keeps it "active
+(exited)"). `notify`, `forking` and `dbus` are not implemented yet and behave like `simple`.
 
 ## Manager environment
 

@@ -4,7 +4,7 @@
 
 It uses `sd-event` from `libsystemd`/`libelogind` for the daemon event loop, but it does not depend on the systemd service manager and does not shell out to `systemctl`. The few `systemctl` calls found in real unit files (`set-environment` and friends) are handled inside the daemon, see [Manager environment](#manager-environment).
 
-Version 0.19. Maintainer: genBTC.
+Version 0.20. Maintainer: genBTC.
 
 ## Current Status
 
@@ -39,10 +39,10 @@ A process cannot change the environment of its parent, so the variables do not r
 
 - The manager environment is not pushed outward: `systemctl` itself cannot reach `coreinitd` (use `coreinitd set-environment`), and nothing writes an environment file or updates the D-Bus activation environment.
 - `start`/`stop`/`restart` work on services only; sockets and timers are set up when the daemon starts. `reload` runs `ExecReload=`; there is no reload of unit files yet. `stop` signals a process group, not a cgroup, so a service that double-forks out of its group escapes it.
-- `Type=notify|dbus|forking|oneshot` readiness is not implemented (every service is treated as `Type=simple`). Exec commands run synchronously, so a slow `ExecStartPre=`/`ExecStop=` blocks the manager (bounded by its timeout) until the job engine in `docs/plan.md` exists. The `@`, `+`, `!` and `:` prefixes are accepted but ignored (no argv[0] override, no privilege handling, no `$VAR` substitution syntax); `$VAR`/`${VAR}` is expanded by the shell, not by coreinitd, and socket units' `ExecStartPre=`/`ExecStopPost=` are not run.
+- `Type=simple`, `exec`, `oneshot` (with `RemainAfterExit=`) and `idle` are honoured; `Type=notify|forking|dbus` are treated as `simple` with a warning (planned next: `NOTIFY_SOCKET`, `PIDFile=`). Exec* commands and start/stop are asynchronous (they never block the manager); `coreinitd start|stop|restart|reload` answer when the job finishes. The `@`, `+`, `!` and `:` prefixes are accepted but ignored (no argv[0] override, no privilege handling, no `$VAR` substitution syntax); `$VAR`/`${VAR}` is expanded by the shell, not by coreinitd, and socket units' `ExecStartPre=`/`ExecStopPost=` are not run.
 - Socket activation still accepts and closes client sockets; full `LISTEN_FDS`/`LISTEN_PID` descriptor passing into activated services is not implemented yet.
 - `Accept=yes` per-connection services are parsed but not implemented.
-- Dependency handling covers `After=`, `Before=`, `Requires=`, `Wants=` and `PartOf=` only. Ordering is spawn order (no readiness, see `Type=` above), so "After=db" does not wait for the database to accept connections. A runtime `stop` signals dependents first but does not wait for them before signalling the unit they depend on. `BindsTo=`, `Requisite=`, `Conflicts=`, `OnFailure=` and targets are not implemented.
+- Dependency handling covers `After=`, `Before=`, `Requires=`, `Wants=` and `PartOf=` only. `After=` waits until the earlier unit is *ready* as its `Type=` defines it (`simple` is ready right after the fork, so "After=db" still does not wait for the database to accept connections unless it is `Type=exec/oneshot`, or `notify`/`forking` once those exist). A runtime `stop` waits for dependents to exit before signalling the unit they depend on. `BindsTo=`, `Requisite=`, `Conflicts=`, `OnFailure=` and targets are not implemented.
 - Service supervision still needs more OpenRC/systemd parity: richer `start-stop-daemon`-style matching, pidfiles, user/group changes, readiness protocols, and interval-based start-limit windows.
 - Sandboxing/cgroups/seccomp helpers are present only as early scaffolding.
 - D-Bus/systemd-compatible unit management and a logging backend are not implemented.
@@ -58,7 +58,7 @@ meson compile -C build
 meson test -C build
 ```
 
-All 20 tests pass with this layout. They cover the C parser, config, the unit-verb table, specifier/environment, the Exec runner and control-request logic, plus shell tests for UNIX and IPv4 socket activation, timer recurrence, service supervision, the CLI drop-in directory, `Environment=`, `set-environment` reaching a socket-activated service, and `start`/`stop`/`restart`/`status` against a live daemon (including process-group cleanup and SIGKILL escalation), dependency ordering, and the Exec* runner. The socket tests start the built daemon, connect to the example UNIX socket at `/tmp/coreinitd-example.sock` and a temporary IPv4 unit on `127.0.0.1:9999`, and then terminate it.
+All 21 tests pass with this layout. They cover the C parser, config, the unit-verb table, specifier/environment, the Exec runner and control-request logic, plus shell tests for UNIX and IPv4 socket activation, timer recurrence, service supervision, the CLI drop-in directory, `Environment=`, `set-environment` reaching a socket-activated service, and `start`/`stop`/`restart`/`status` against a live daemon (including process-group cleanup and SIGKILL escalation), dependency ordering, the Exec* runner, and the job engine (`Type=` readiness, deferred replies, async stop order, graceful shutdown). The socket tests start the built daemon, connect to the example UNIX socket at `/tmp/coreinitd-example.sock` and a temporary IPv4 unit on `127.0.0.1:9999`, and then terminate it.
 
 **The build directory must be called `build` at the repository root.** `test-unit-parsing` and `test-config-parsing` write fixtures to `build/...` relative to the source root, so in any other build directory those two fail with `fopen ... No such file or directory` (the rest still pass).
 

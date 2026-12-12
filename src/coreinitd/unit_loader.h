@@ -56,6 +56,8 @@ typedef struct {
     int sandbox;
     int sandbox_set;
     char type_name[32];
+    int remain_after_exit;      /* RemainAfterExit= (Type=oneshot stays "active (exited)") */
+    char pid_file[UNIT_VALUE_LEN];  /* PIDFile= (parsed; used by Type=forking, TODO) */
     char bus_name[128];
     UnitStringList environment;
     UnitStringList ambient_capabilities;

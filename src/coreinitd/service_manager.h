@@ -13,54 +13,84 @@ typedef enum {
     SERVICE_FAILED
 } ServiceState;
 
-typedef struct {
+/* Where a service is in its start/stop sequence while its state is STARTING or STOPPING. */
+typedef enum {
+    PHASE_NONE,
+    PHASE_START_PRE,     /* ExecStartPre= running */
+    PHASE_START_READY,   /* ExecStart= spawned, waiting for readiness (Type=exec/oneshot/forking/notify) */
+    PHASE_START_POST,    /* ExecStartPost= running */
+    PHASE_STOP_PRE,      /* ExecStop= running */
+    PHASE_STOP_WAIT,     /* signals sent, waiting for the process to exit */
+    PHASE_STOP_POST      /* ExecStopPost= running */
+} ServicePhase;
+
+struct ExecSeq;
+struct sd_event_source;
+
+typedef struct ServiceEntry {
     Unit *unit;
-    pid_t pid;
+    pid_t pid;                /* main process, or -1 */
+    pid_t pgid;               /* process group of the spawned process (what stop signals) */
     ServiceState state;
+    ServicePhase phase;
     int last_status;
-    int restart_count;
-    int stopping;
-    int restart_after_stop;   /* set by `restart`: spawn again once the old process is reaped */
+    int restart_count;        /* start attempts */
+    int stopping;             /* a stop was requested (or a failed start is being torn down) */
     int mark_failed;          /* the unit is being torn down because a start step failed: end as FAILED */
+    int pending_exit;         /* the main process exited while ExecStartPost= was still running */
+    int pending_status;
+    int start_failure;        /* the current teardown is the result of a failed start */
+    int remain_exited;        /* active (exited): Type=oneshot with RemainAfterExit= */
+    pid_t kill_pgid;          /* group the SIGKILL timer cleans up */
+
+    struct ExecSeq *seq;              /* running Exec*= sequence of the current phase */
+    struct ExecSeq *reload_seq;       /* running ExecReload= sequence */
+    struct sd_event_source *start_timer;    /* TimeoutStartSec= */
+    struct sd_event_source *kill_timer;     /* SIGKILL after TimeoutStopSec= */
+    struct sd_event_source *restart_timer;  /* Restart= delay */
 } ServiceEntry;
 
+/* Events reported to the observer (the job engine) as units change state. */
+typedef enum {
+    SERVICE_EVENT_STARTED,        /* became active (ready) */
+    SERVICE_EVENT_START_FAILED,   /* a start attempt failed or was cancelled */
+    SERVICE_EVENT_STOPPED         /* a stop finished (also after an unexpected exit) */
+} ServiceEvent;
+
+typedef void (*ServiceObserver)(Unit *unit, ServiceEvent event, void *userdata);
+void service_manager_set_observer(ServiceObserver fn, void *userdata);
+
+/*
+ * Start and stop are asynchronous state machines driven by the event loop; the job engine
+ * (job.c) orders them. Results arrive as ServiceEvent notifications.
+ *   service_manager_start:  0 = start begun (a STARTED or START_FAILED event follows),
+ *                           1 = already active, 2 = already starting, -1 = refused or failed at once.
+ *   service_manager_stop:   0 = stop begun (a STOPPED event follows), 1 = nothing to stop.
+ *   service_manager_reload: runs ExecReload= without blocking; `done(unit, rc, userdata)` gets 0 or -1.
+ *                           Returns 0 = started, 1 = not running, 2 = no ExecReload=, -1 = error.
+ */
 int service_manager_start(Unit *unit);
+int service_manager_stop(Unit *unit);
+typedef void (*ServiceReloadDone)(Unit *unit, int rc, void *userdata);
+int service_manager_reload(Unit *unit, ServiceReloadDone done, void *userdata);
+
 void service_manager_reap(pid_t pid);
 void service_manager_reap_status(pid_t pid, int status);
 void service_manager_status(void);
 
-/*
- * Manual control (used by the control socket).
- *   service_manager_stop:    0 = SIGTERM sent (SIGKILL follows after TimeoutStopSec=) or a pending
- *                            restart was cancelled, 1 = the service was not running.
- *   service_manager_restart: 0 = restart scheduled / service started, -1 = could not start.
- *   service_manager_state_text: one-line state ("active (running), PID 42, ..."); returns 1 if the
- *                            service has never been started, 0 otherwise. `active` (optional) is set
- *                            to 1 when the service is running.
- */
-int service_manager_stop(Unit *unit);
-int service_manager_restart(Unit *unit);
-/*
- * service_manager_reload: run the ExecReload= commands of a running service.
- *   0 = reloaded, 1 = not running, 2 = no ExecReload= configured, -1 = a command failed.
- */
-int service_manager_reload(Unit *unit);
+/* One-line state ("active (running), PID 42, ..."); returns 1 if never started, 0 otherwise.
+ * `active` (optional) is set to 1 when the service is active. */
 int service_manager_state_text(const Unit *unit, char *buf, size_t len, int *active);
-void service_manager_stop_all(void);
 
-/*
- * Dependency-aware entry points (After=/Before=/Requires=/Wants=/PartOf=).
- * service_manager_set_units() registers the loaded unit table used to resolve names.
- *   start_units:   start `roots` plus everything they pull in, in dependency order
- *                  (0 = every root started or already running, -1 = some failed).
- *   start_unit:    start_units() for one unit; returns -1 if that unit could not start.
- *   stop_unit:     stop the unit and everything that Requires=/is PartOf= it.
- *   restart_unit:  restart the unit and its currently running dependents.
- */
+/* 1 if the unit has a service entry in an active, starting or stopping state. */
+int service_manager_is_busy(const Unit *unit);
+int service_manager_is_active(const Unit *unit);
+
+/* Register the loaded unit table (names in Requires=/After=/... resolve against it). */
 void service_manager_set_units(Unit *units, size_t count);
-int service_manager_start_units(Unit *const *roots, size_t nroots);
-int service_manager_start_unit(Unit *unit);
-int service_manager_stop_unit(Unit *unit);
-int service_manager_restart_unit(Unit *unit);
+Unit *service_manager_units(size_t *count);
+
+/* Emergency teardown without the event loop: cancel everything, SIGTERM, brief wait, SIGKILL. */
+void service_manager_stop_all(void);
 
 #endif

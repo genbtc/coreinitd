@@ -271,7 +271,7 @@ int exec_command_is_direct(const char *command) {
     return quote == 0;
 }
 
-void exec_replace_process(const char *command) {
+int exec_replace_process(const char *command) {
     /* The manager blocks SIGCHLD/SIGINT/SIGTERM for its signalfd-style event loop, and a blocked
      * mask survives exec: without this a service would never see SIGTERM. */
     sigset_t none;
@@ -285,13 +285,16 @@ void exec_replace_process(const char *command) {
         if (argc > 0) {
             argv[argc] = NULL;
             execvp(argv[0], argv);
+            int saved = errno;
             perror("[exec_hooks] exec");
-            return;
+            return saved;
         }
     }
 
     execl("/bin/sh", "sh", "-c", command, (char *)NULL);
+    int saved = errno;
     perror("[exec_hooks] exec /bin/sh");
+    return saved;
 }
 
 static void set_ctx_env(const ExecContext *ctx) {
@@ -310,9 +313,7 @@ static void set_ctx_env(const ExecContext *ctx) {
         setenv("EXIT_STATUS", ctx->exit_status, 1);
 }
 
-/* Run `command` through /bin/sh and wait up to timeout_sec. 0 on exit status 0. */
-static int run_shell_command(const Unit *unit, const char *command, const char *label,
-                             int timeout_sec, const ExecContext *ctx) {
+pid_t exec_spawn_command(const Unit *unit, const char *command, const ExecContext *ctx) {
     pid_t pid = fork();
     if (pid < 0) {
         perror("[exec_hooks] fork");
@@ -328,6 +329,32 @@ static int run_shell_command(const Unit *unit, const char *command, const char *
     }
 
     setpgid(pid, pid);
+    return pid;
+}
+
+int exec_prepare_command(const Unit *unit, const char *raw, ExecPrefix *prefix, char *out, size_t out_len) {
+    ExecPrefix local;
+    const char *text = exec_parse_prefix(raw, prefix ? prefix : &local);
+    if (!*text)
+        return 1;
+    if (expand_specifiers(text, out, out_len, unit->name) != 0)
+        return -1;
+    return 0;
+}
+
+int exec_try_builtin_command(const char *command, int *status) {
+    char storage[UNIT_VALUE_LEN * 4];
+    char *argv[EXEC_MAX_WORDS];
+    int argc = exec_split_words(command, storage, sizeof(storage), argv, EXEC_MAX_WORDS);
+    return argc > 0 && exec_try_builtin(argv, argc, status);
+}
+
+/* Run `command` through exec_spawn_command and wait up to timeout_sec. 0 on exit status 0. */
+static int run_shell_command(const Unit *unit, const char *command, const char *label,
+                             int timeout_sec, const ExecContext *ctx) {
+    pid_t pid = exec_spawn_command(unit, command, ctx);
+    if (pid < 0)
+        return -1;
 
     int status = 0;
     long waited_ms = 0;

@@ -11,4 +11,7 @@ int event_loop_init(void);
 int event_loop_run(void);
 void event_loop_shutdown(void);
 
+/* Stop all services in dependency order, then leave the loop (a second call forces the exit). */
+void event_loop_request_shutdown(void);
+
 #endif

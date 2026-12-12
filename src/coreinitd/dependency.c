@@ -52,6 +52,27 @@ Unit *dependency_find(Unit *units, size_t count, const char *name) {
     return NULL;
 }
 
+static int list_names(const UnitStringList *list, const Unit *u) {
+    size_t cursor = 0;
+    char name[UNIT_VALUE_LEN];
+    while (dependency_next_name(list, &cursor, name, sizeof(name)))
+        if (name_matches(u, name))
+            return 1;
+    return 0;
+}
+
+int dependency_orders_before(const Unit *first, const Unit *second) {
+    if (!first || !second || first == second)
+        return 0;
+    return list_names(&second->after, first) || list_names(&first->before, second);
+}
+
+int dependency_depends_on(const Unit *unit, const Unit *target) {
+    if (!unit || !target || unit == target)
+        return 0;
+    return list_names(&unit->requires, target) || list_names(&unit->part_of, target);
+}
+
 int dependency_next_name(const UnitStringList *list, size_t *cursor, char *name, size_t name_len) {
     if (!list || !cursor || !name || name_len == 0)
         return 0;

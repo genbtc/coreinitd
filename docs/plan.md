@@ -26,12 +26,20 @@ Dependencies between them decide the order:
 Implemented in `exec_hooks.c` (not a separate module): `ExecStartPre=`, `ExecStartPost=`, `ExecStop=`,
 `ExecStopPost=`, `ExecReload=` as lists with `-` handling, `$MAINPID`/`$SERVICE_RESULT`/`$EXIT_CODE`/
 `$EXIT_STATUS`, `TimeoutStartSec=`/`TimeoutSec=`, `coreinitd reload`, `-ExecStart=`, direct `execvp` for
-plain commands, and a clean signal mask in children. Left for later: the commands run synchronously
-(blocking the manager) until the job engine in item 1 exists; `@ + ! :` prefixes are accepted but not
-honoured; socket units' `ExecStartPre=`/`ExecStopPost=`; failed `ExecStartPre=` does not yet trigger
-`Restart=`.
+plain commands, and a clean signal mask in children. Follow-ups: asynchronous commands and
+`Restart=` after a failed `ExecStartPre=` landed with the job engine (0.20); still open: `@ + ! :`
+prefixes are accepted but not honoured, and socket units' `ExecStartPre=`/`ExecStopPost=` are not run.
 
-### 1. Readiness (`Type=`) and an asynchronous job engine
+### 1. Readiness (`Type=`) and an asynchronous job engine - PARTLY DONE (0.20)
+
+Done in 0.20: `exec_seq.c` (asynchronous Exec* sequences), the service state machine in
+`service_manager.c` (phases: ExecStartPre → spawn/ready → ExecStartPost → active; stop: ExecStop →
+SIGTERM → kill timer → ExecStopPost), `job.c` (start/stop/restart transactions ordered by readiness,
+failed `Requires=` propagation, stop waiting for dependents), `Type=exec` and `Type=oneshot`
+(`RemainAfterExit=`), `TimeoutStartSec=` as a start timeout, deferred control-socket replies and
+graceful shutdown (SIGTERM/`--run-for-sec` stop services through the job engine while the loop runs).
+**Still open (next PR):** `Type=notify` (`NOTIFY_SOCKET`), `Type=forking` (`PIDFile=`), `dbus`,
+socket units' `ExecStartPre=`/`ExecStopPost=`. The original design notes follow.
 
 Today `service_manager_start_units()` is a synchronous loop. To make `After=` mean "ready", starts
 become *jobs*:

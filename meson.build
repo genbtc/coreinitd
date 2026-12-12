@@ -1,5 +1,5 @@
 project('coreinitd', 'c',
-  version : '0.19',
+  version : '0.20',
   default_options : ['warning_level=2', 'c_std=gnu11'])
 
 # Single source of truth for the version printed by `coreinitd --version`.
@@ -30,6 +30,8 @@ coreinitd_src = files(
   'src/coreinitd/dependency.c',
   'src/coreinitd/spawn_env.c',
   'src/coreinitd/exec_hooks.c',
+  'src/coreinitd/exec_seq.c',
+  'src/coreinitd/job.c',
   'src/coreinitd/control.c',
   'src/coreinitd/timerd.c',
   'src/helpers/parse_sec-to-int.c'
@@ -82,6 +84,8 @@ service_manager_safety_test = executable('test-service-manager-safety',
   'src/coreinitd/dependency.c',
   'src/coreinitd/spawn_env.c',
   'src/coreinitd/exec_hooks.c',
+  'src/coreinitd/exec_seq.c',
+  'src/coreinitd/job.c',
   'src/coreinitd/config.c',
   'src/helpers/parse_sec-to-int.c',
   dependencies: libsd,
@@ -167,6 +171,8 @@ control_test = executable('test-control',
   'src/coreinitd/dependency.c',
   'src/coreinitd/spawn_env.c',
   'src/coreinitd/exec_hooks.c',
+  'src/coreinitd/exec_seq.c',
+  'src/coreinitd/job.c',
   'src/coreinitd/config.c',
   'src/helpers/parse_sec-to-int.c',
   dependencies: libsd,
@@ -176,6 +182,13 @@ test('control', control_test)
 
 test('control-commands',
   find_program('tests/test-control-commands.sh'),
+  env: {'COREINITD_BIN': coreinitd.full_path()},
+  workdir: meson.project_source_root(),
+  timeout: 90,
+  depends: coreinitd)
+
+test('job-engine',
+  find_program('tests/test-job-engine.sh'),
   env: {'COREINITD_BIN': coreinitd.full_path()},
   workdir: meson.project_source_root(),
   timeout: 90,

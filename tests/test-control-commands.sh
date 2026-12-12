@@ -157,9 +157,10 @@ wait_gone "$P2" 50 || fail "old processes (group $P2) survived restart"
 expect_rc 0 start stubborn
 wait_status stubborn 0
 SP=$(unit_pid stubborn)
-expect_rc 0 stop stubborn
-sleep 0.4
-kill -s 0 -- "-$SP" 2>/dev/null || fail "stubborn exited on SIGTERM; test is not exercising escalation"
+T0=$(date +%s%N)
+expect_rc 0 stop stubborn    # the reply comes when the job is done, i.e. after the SIGKILL escalation
+T1=$(date +%s%N)
+[ $(( (T1 - T0) / 1000000 )) -ge 900 ] || fail "stubborn stopped in under TimeoutStopSec=1: test is not exercising escalation"
 wait_gone "$SP" 50 || fail "stubborn (group $SP) survived TimeoutStopSec=1: no SIGKILL escalation"
 wait_status stubborn 3
 

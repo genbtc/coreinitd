@@ -59,6 +59,12 @@ int dependency_sort(Unit *const *set, size_t n, Unit **out, size_t *level);
  */
 Unit **dependency_dependents(Unit *units, size_t count, const Unit *target, size_t *n_out);
 
+/* 1 if `first` must start before `second` (second After= first, or first Before= second). */
+int dependency_orders_before(const Unit *first, const Unit *second);
+
+/* 1 if `unit` Requires= or is PartOf= `target` (a direct dependency, not transitive). */
+int dependency_depends_on(const Unit *unit, const Unit *target);
+
 /* Iterate the individual names in a verb list (splits values on whitespace).
  * Pass *cursor = 0 initially; returns 0 when exhausted. */
 int dependency_next_name(const UnitStringList *list, size_t *cursor, char *name, size_t name_len);

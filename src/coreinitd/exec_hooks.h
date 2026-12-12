@@ -57,9 +57,10 @@ int exec_command_is_direct(const char *command);
 
 /*
  * Replace the current process with `command`: directly when exec_command_is_direct(), otherwise
- * via /bin/sh -c. Only returns (after logging) if the exec failed; callers then _exit(127).
+ * via /bin/sh -c. Only returns (after logging) if the exec failed, with the errno of the failure;
+ * callers then _exit(127).
  */
-void exec_replace_process(const char *command);
+int exec_replace_process(const char *command);
 
 /*
  * Command prefixes of an Exec*= line, as in systemd.exec(5): any mix of `-` `@` `+` `!` `:`
@@ -82,6 +83,25 @@ typedef struct {
     const char *exit_code;      /* $EXIT_CODE: exited, killed */
     const char *exit_status;    /* $EXIT_STATUS: exit code or signal name/number */
 } ExecContext;
+
+/*
+ * Prepare one Exec*= entry for running: validate it, parse prefixes and expand specifiers into
+ * `out`. Returns 0 and fills `prefix`/`out`; returns 1 if the entry is empty (nothing to run) and
+ * -1 if it is invalid (unterminated, or specifiers cannot be expanded).
+ */
+int exec_prepare_command(const Unit *unit, const char *raw, ExecPrefix *prefix, char *out, size_t out_len);
+
+/*
+ * Run a prepared command if it is one of the in-daemon builtins (`systemctl ...-environment`).
+ * Returns 1 and sets *status when it was handled, 0 if it must be executed as a process.
+ */
+int exec_try_builtin_command(const char *command, int *status);
+
+/*
+ * Fork a child that runs `command` (see exec_replace_process) in its own process group with the
+ * unit's Environment= and `ctx` applied. Returns the child PID, or -1.
+ */
+pid_t exec_spawn_command(const Unit *unit, const char *command, const ExecContext *ctx);
 
 /*
  * Run the commands in `list` one after another from the manager (this blocks the event loop
