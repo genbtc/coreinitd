@@ -15,6 +15,7 @@
 #include <systemd/sd-event.h>
 #include "unit_loader.h"
 #include "service_manager.h"
+#include "job.h"
 #include "socket_activation.h"
 #include "config.h"
 #include "spawn_env.h"
@@ -190,7 +191,7 @@ static void activate_matching_service(SocketActivation *sa) {
     if (service) {
         fprintf(stderr, "[socket_activation] Activating service %s for socket %s\n",
                 service->name, sa->unit->name);
-        service_manager_start_unit(service);
+        job_start(&service, 1, NULL, NULL);
     } else {
         fprintf(stderr, "[socket_activation] No matching service for socket %s\n", sa->unit->name);
     }

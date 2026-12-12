@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 #include "service_manager.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -9,11 +10,13 @@
 #include <sys/wait.h>
 #include <signal.h>
 #include <time.h>
+#include <fcntl.h>
 #include <systemd/sd-event.h>
 #include "config.h"
 #include "event_loop.h"
 #include "spawn_env.h"
 #include "exec_hooks.h"
+#include "exec_seq.h"
 #include "dependency.h"
 
 int parse_sec_to_int(const char *str, int *out);
@@ -21,9 +24,6 @@ int parse_sec_to_int(const char *str, int *out);
 static ServiceEntry service_table[COREINITD_MAX_SERVICES_CAPACITY];
 static size_t service_count = 0;
 
-typedef struct {
-    ServiceEntry *entry;
-} RestartJob;
 
 static const char *service_state_name(ServiceState state) {
     switch (state) {
@@ -233,174 +233,605 @@ static void signal_service(const Unit *unit, pid_t pid, int sig) {
         kill(pid, sig);
 }
 
-static int spawn_service(ServiceEntry *entry) {
-    if (!entry || !entry->unit) {
-        fprintf(stderr, "[service_manager] Cannot spawn service from a NULL entry or unit\n");
-        return -1;
-    }
+/* ---- observer ---------------------------------------------------------- */
 
-    if (!unit_field_is_nonempty(entry->unit->exec_start, sizeof(entry->unit->exec_start), "ExecStart", entry->unit)) {
-        entry->state = SERVICE_FAILED;
-        entry->pid = -1;
-        return -1;
-    }
+static ServiceObserver observer_fn = NULL;
+static void *observer_ud = NULL;
 
-    if (!start_limit_allows(entry)) {
-        entry->state = SERVICE_FAILED;
-        entry->pid = -1;
-        return -1;
-    }
+void service_manager_set_observer(ServiceObserver fn, void *userdata) {
+    observer_fn = fn;
+    observer_ud = userdata;
+}
 
-    if (entry->unit->exec_start_pre.count > 0 &&
-        exec_run_list(entry->unit, &entry->unit->exec_start_pre, "ExecStartPre",
-                      start_timeout_sec(entry->unit), 1, NULL) != 0) {
-        fprintf(stderr, "[service_manager] ExecStartPre of %s failed; not starting\n",
+static void emit(ServiceEntry *entry, ServiceEvent ev) {
+    if (observer_fn && entry && entry->unit)
+        observer_fn(entry->unit, ev, observer_ud);
+}
+
+/* ---- types -------------------------------------------------------------- */
+
+typedef enum { TYPE_SIMPLE, TYPE_EXEC, TYPE_ONESHOT } ServiceKind;
+
+static ServiceKind service_kind(const Unit *unit) {
+    const char *t = unit->type_name;
+    if (!t[0] || strcasecmp(t, "simple") == 0 || strcasecmp(t, "idle") == 0)
+        return TYPE_SIMPLE;
+    if (strcasecmp(t, "exec") == 0)
+        return TYPE_EXEC;
+    if (strcasecmp(t, "oneshot") == 0)
+        return TYPE_ONESHOT;
+    if (strcasecmp(t, "forking") == 0 || strcasecmp(t, "notify") == 0 || strcasecmp(t, "dbus") == 0)
+        fprintf(stderr, "[service_manager] %s: Type=%s is not implemented yet, treating it as Type=simple\n",
+                unit_name_or_unknown(unit), t);
+    else
+        fprintf(stderr, "[service_manager] %s: unknown Type=%s, treating it as Type=simple\n",
+                unit_name_or_unknown(unit), t);
+    return TYPE_SIMPLE;
+}
+
+/* ---- helpers ------------------------------------------------------------ */
+
+#define SYNTHETIC_FAILURE (1 << 8)      /* wait status "exit 1" for failures without a process */
+
+static ServiceEntry *find_entry(Unit *unit) {
+    if (!unit)
+        return NULL;
+    for (size_t i = 0; i < service_count; i++)
+        if (service_table[i].unit == unit)
+            return &service_table[i];
+    return NULL;
+}
+
+static void cancel_source(sd_event_source **src) {
+    if (*src) {
+        sd_event_source_set_enabled(*src, SD_EVENT_OFF);
+        sd_event_source_unref(*src);
+        *src = NULL;
+    }
+}
+
+static void cancel_seq(ServiceEntry *entry) {
+    if (entry->seq) {
+        ExecSeq *s = entry->seq;
+        entry->seq = NULL;
+        exec_seq_cancel(s);
+    }
+}
+
+static int arm_timer(ServiceEntry *entry, sd_event_source **slot, int seconds,
+                     sd_event_time_handler_t handler) {
+    cancel_source(slot);
+    if (!event || seconds <= 0)
+        return 0;
+    uint64_t now;
+    if (sd_event_now(event, CLOCK_MONOTONIC, &now) < 0)
+        return -1;
+    return sd_event_add_time(event, slot, CLOCK_MONOTONIC, now + (uint64_t)seconds * 1000000, 0,
+                             handler, entry) < 0 ? -1 : 0;
+}
+
+static void begin_stop_post(ServiceEntry *entry);
+static void finalize(ServiceEntry *entry);
+static void start_failed(ServiceEntry *entry, int status, const char *why);
+
+/* ---- Restart= ------------------------------------------------------------ */
+
+static int begin_start(ServiceEntry *entry);
+
+static int on_restart_timer(sd_event_source *s, uint64_t usec, void *userdata) {
+    (void)usec;
+    ServiceEntry *entry = userdata;
+    sd_event_source_unref(s);
+    entry->restart_timer = NULL;
+
+    if (entry->stopping || entry->pid > 0 || entry->phase != PHASE_NONE)
+        return 0;
+    fprintf(stderr, "[service_manager] Restarting %s\n", unit_name_or_unknown(entry->unit));
+    begin_start(entry);
+    return 0;
+}
+
+static void schedule_restart(ServiceEntry *entry) {
+    int delay = parse_seconds_or_default(entry->unit->restart_sec, sizeof(entry->unit->restart_sec), 1);
+    if (!event) {
+        fprintf(stderr, "[service_manager] No event loop available; cannot restart %s\n",
                 unit_name_or_unknown(entry->unit));
-        entry->state = SERVICE_FAILED;
-        entry->pid = -1;
-        return -1;
+        return;
     }
 
-    ExecPrefix exec_prefix;
-    const char *exec_text = exec_parse_prefix(entry->unit->exec_start, &exec_prefix);
+    cancel_source(&entry->restart_timer);
+    uint64_t now;
+    if (sd_event_now(event, CLOCK_MONOTONIC, &now) < 0 ||
+        sd_event_add_time(event, &entry->restart_timer, CLOCK_MONOTONIC,
+                          now + (uint64_t)delay * 1000000, 0, on_restart_timer, entry) < 0) {
+        fprintf(stderr, "[service_manager] Failed to schedule restart for %s\n", unit_name_or_unknown(entry->unit));
+        entry->restart_timer = NULL;
+        return;
+    }
+
+    entry->state = SERVICE_STARTING;
+    fprintf(stderr, "[service_manager] Scheduled restart for %s in %ds\n", unit_name_or_unknown(entry->unit), delay);
+}
+
+/* ---- kill escalation ------------------------------------------------------ */
+
+static int on_kill_timer(sd_event_source *s, uint64_t usec, void *userdata) {
+    (void)usec;
+    ServiceEntry *entry = userdata;
+    sd_event_source_unref(s);
+    entry->kill_timer = NULL;
+
+    pid_t pgid = entry->kill_pgid;
+    if (pgid <= 0)
+        return 0;
+    int process_only = strcasecmp(entry->unit->kill_mode, "process") == 0;
+
+    if (process_only) {
+        if (entry->pid == pgid) {
+            fprintf(stderr, "[service_manager] %s did not exit after SIGTERM, sending SIGKILL (PID %d)\n",
+                    unit_name_or_unknown(entry->unit), pgid);
+            kill(pgid, SIGKILL);
+        }
+    } else if (kill(-pgid, 0) == 0) {
+        fprintf(stderr, "[service_manager] %s still has processes after SIGTERM, sending SIGKILL to group %d\n",
+                unit_name_or_unknown(entry->unit), pgid);
+        kill(-pgid, SIGKILL);
+    }
+    return 0;
+}
+
+/* ---- starting -------------------------------------------------------------- */
+
+static int on_start_timeout(sd_event_source *s, uint64_t usec, void *userdata) {
+    (void)usec;
+    ServiceEntry *entry = userdata;
+    sd_event_source_unref(s);
+    entry->start_timer = NULL;
+    start_failed(entry, SYNTHETIC_FAILURE, "start timed out");
+    return 0;
+}
+
+static void start_complete(ServiceEntry *entry) {
+    cancel_source(&entry->start_timer);
+    entry->phase = PHASE_NONE;
+    entry->state = SERVICE_ACTIVE;
+    emit(entry, SERVICE_EVENT_STARTED);
+}
+
+static void handle_exit(ServiceEntry *entry, int status);
+
+static void post_done(void *ud, int failures) {
+    ServiceEntry *entry = ud;
+    entry->seq = NULL;
+
+    if (failures > 0) {
+        /* Like systemd: a failed ExecStartPost= takes the service down and fails the unit. */
+        start_failed(entry, SYNTHETIC_FAILURE, "ExecStartPost failed");
+        return;
+    }
+
+    if (entry->pending_exit) {
+        int status = entry->pending_status;
+        entry->pending_exit = 0;
+        if (!status_is_success(entry->unit, status)) {
+            start_failed(entry, status, "process failed during start");
+            return;
+        }
+        cancel_source(&entry->start_timer);
+        if (service_kind(entry->unit) == TYPE_ONESHOT && entry->unit->remain_after_exit) {
+            entry->phase = PHASE_NONE;
+            entry->state = SERVICE_ACTIVE;
+            entry->remain_exited = 1;
+            emit(entry, SERVICE_EVENT_STARTED);
+            return;
+        }
+        entry->phase = PHASE_NONE;
+        entry->state = SERVICE_ACTIVE;
+        emit(entry, SERVICE_EVENT_STARTED);
+        handle_exit(entry, status);
+        return;
+    }
+
+    start_complete(entry);
+}
+
+/* The main process is ready (or, for Type=oneshot, finished): run ExecStartPost=. */
+static void start_post(ServiceEntry *entry) {
+    entry->phase = PHASE_START_POST;
+    int post_timeout = entry->unit->timeout_start_sec[0] ? start_timeout_sec(entry->unit) : EXEC_POST_TIMEOUT_SEC;
+    ExecContext ctx = { .main_pid = entry->pid };
+    ExecSeq *s = NULL;
+    if (exec_seq_start(entry->unit, &entry->unit->exec_start_post, "ExecStartPost", post_timeout, 1, &ctx,
+                       post_done, entry, &s) < 0) {
+        start_failed(entry, SYNTHETIC_FAILURE, "cannot run ExecStartPost");
+        return;
+    }
+    if (s)
+        entry->seq = s;
+}
+
+/* Fork ExecStart=. Returns 0 and sets entry->pid; for Type=exec waits for the exec to succeed. */
+static int spawn_main(ServiceEntry *entry, ServiceKind kind) {
+    Unit *unit = entry->unit;
+    ExecPrefix prefix;
+    const char *exec_text = exec_parse_prefix(unit->exec_start, &prefix);
     if (!*exec_text) {
-        fprintf(stderr, "[service_manager] ExecStart of %s has no command\n", unit_name_or_unknown(entry->unit));
-        entry->state = SERVICE_FAILED;
-        entry->pid = -1;
+        fprintf(stderr, "[service_manager] ExecStart of %s has no command\n", unit_name_or_unknown(unit));
         return -1;
     }
 
     char command[UNIT_VALUE_LEN * 4];
-    if (expand_specifiers(exec_text, command, sizeof(command), entry->unit->name) != 0) {
-        fprintf(stderr, "[service_manager] Cannot expand specifiers in ExecStart for %s\n",
-                unit_name_or_unknown(entry->unit));
-        entry->state = SERVICE_FAILED;
-        entry->pid = -1;
+    if (expand_specifiers(exec_text, command, sizeof(command), unit->name) != 0) {
+        fprintf(stderr, "[service_manager] Cannot expand specifiers in ExecStart for %s\n", unit_name_or_unknown(unit));
+        return -1;
+    }
+
+    int pipefd[2] = { -1, -1 };
+    if (kind == TYPE_EXEC && pipe2(pipefd, O_CLOEXEC) < 0) {
+        perror("pipe2");
         return -1;
     }
 
     pid_t pid = fork();
     if (pid == 0) {
-        if (bounded_strlen(entry->unit->exec_start, sizeof(entry->unit->exec_start), NULL) != 0) {
-            fprintf(stderr, "[service_manager] Refusing to execute unterminated ExecStart for %s\n",
-                    unit_name_or_unknown(entry->unit));
-            _exit(127);
-        }
+        if (pipefd[0] >= 0)
+            close(pipefd[0]);
         setpgid(0, 0);   /* own process group, so stop/restart can signal the whole service */
-        apply_unit_environment(entry->unit);
-        exec_replace_process(command);
+        apply_unit_environment(unit);
+        int err = exec_replace_process(command);
+        if (pipefd[1] >= 0) {
+            ssize_t w = write(pipefd[1], &err, sizeof(err));
+            (void)w;
+        }
         _exit(127);
     }
 
     if (pid < 0) {
         perror("fork failed");
-        entry->state = SERVICE_FAILED;
+        if (pipefd[0] >= 0) { close(pipefd[0]); close(pipefd[1]); }
         return -1;
     }
 
     setpgid(pid, pid);   /* also from the parent: whichever runs first wins, both agree */
 
+    if (pipefd[0] >= 0) {
+        close(pipefd[1]);
+        /* The write end is close-on-exec: EOF means exec() succeeded, an int means it failed. */
+        int err = 0;
+        ssize_t n;
+        while ((n = read(pipefd[0], &err, sizeof(err))) < 0 && errno == EINTR)
+            ;
+        close(pipefd[0]);
+        if (n == (ssize_t)sizeof(err)) {
+            fprintf(stderr, "[service_manager] Failed to execute %s: %s\n", unit_name_or_unknown(unit), strerror(err));
+            /* The child exits 127 on its own; it is reaped like any other main process. */
+            entry->pid = pid;
+            entry->pgid = pid;
+            entry->kill_pgid = pid;
+            return -2;
+        }
+    }
+
     entry->pid = pid;
-    entry->state = SERVICE_ACTIVE;
-    entry->stopping = 0;
-    entry->restart_count++;
+    entry->pgid = pid;
+    entry->kill_pgid = pid;
+    return 0;
+}
+
+static void pre_done(void *ud, int failures) {
+    ServiceEntry *entry = ud;
+    entry->seq = NULL;
+
+    if (failures > 0) {
+        fprintf(stderr, "[service_manager] ExecStartPre of %s failed; not starting\n", unit_name_or_unknown(entry->unit));
+        start_failed(entry, SYNTHETIC_FAILURE, "ExecStartPre failed");
+        return;
+    }
+
+    ServiceKind kind = service_kind(entry->unit);
+    int rc = spawn_main(entry, kind);
+    if (rc == -2) {
+        start_failed(entry, SYNTHETIC_FAILURE, "exec failed");
+        return;
+    }
+    if (rc < 0) {
+        start_failed(entry, SYNTHETIC_FAILURE, "cannot spawn");
+        return;
+    }
 
     fprintf(stderr, "[service_manager] Started %s (PID %d, start #%d)\n",
-            unit_name_or_unknown(entry->unit), pid, entry->restart_count);
+            unit_name_or_unknown(entry->unit), entry->pid, entry->restart_count);
 
-    int post_timeout = entry->unit->timeout_start_sec[0] ? start_timeout_sec(entry->unit)
-                                                         : EXEC_POST_TIMEOUT_SEC;
-    if (entry->unit->exec_start_post.count > 0 &&
-        exec_run_list(entry->unit, &entry->unit->exec_start_post, "ExecStartPost",
-                      post_timeout, 0, NULL) != 0) {
-        /* Like systemd: a failed ExecStartPost= takes the service down and fails the unit. */
-        fprintf(stderr, "[service_manager] ExecStartPost of %s failed; stopping it\n",
-                unit_name_or_unknown(entry->unit));
-        entry->stopping = 1;
-        entry->mark_failed = 1;
-        entry->restart_after_stop = 0;
-        entry->state = SERVICE_STOPPING;
-        signal_service(entry->unit, pid, SIGKILL);
+    if (kind == TYPE_ONESHOT) {
+        entry->phase = PHASE_START_READY;      /* ready when the process has exited */
+        if (!event) {                          /* no loop to reap it: wait here */
+            int status = 0;
+            pid_t pid = entry->pid;
+            while (waitpid(pid, &status, 0) < 0 && errno == EINTR)
+                ;
+            entry->pid = -1;
+            entry->last_status = status;
+            entry->pending_exit = 1;
+            entry->pending_status = status;
+            start_post(entry);
+        }
+        return;
+    }
+
+    start_post(entry);
+}
+
+static int begin_start(ServiceEntry *entry) {
+    Unit *unit = entry->unit;
+
+    if (!unit_field_is_nonempty(unit->exec_start, sizeof(unit->exec_start), "ExecStart", unit)) {
+        entry->state = SERVICE_FAILED;
         return -1;
     }
+
+    if (!start_limit_allows(entry)) {
+        entry->state = SERVICE_FAILED;
+        emit(entry, SERVICE_EVENT_START_FAILED);
+        return -1;
+    }
+
+    cancel_source(&entry->restart_timer);
+    cancel_source(&entry->kill_timer);
+    entry->restart_count++;
+    entry->state = SERVICE_STARTING;
+    entry->phase = PHASE_START_PRE;
+    entry->stopping = 0;
+    entry->mark_failed = 0;
+    entry->start_failure = 0;
+    entry->pending_exit = 0;
+    entry->remain_exited = 0;
+    entry->pid = -1;
+    entry->pgid = -1;
+
+    int timeout = start_timeout_sec(unit);
+    if (service_kind(unit) == TYPE_ONESHOT && !unit->timeout_start_sec[0])
+        timeout = 0;                           /* oneshot: no start timeout unless configured */
+    arm_timer(entry, &entry->start_timer, timeout, on_start_timeout);
+
+    ExecSeq *s = NULL;
+    if (exec_seq_start(unit, &unit->exec_start_pre, "ExecStartPre", timeout > 0 ? timeout : 3600, 1, NULL,
+                       pre_done, entry, &s) < 0) {
+        start_failed(entry, SYNTHETIC_FAILURE, "cannot run ExecStartPre");
+        return 0;
+    }
+    if (s)
+        entry->seq = s;
     return 0;
 }
 
-static ServiceEntry *find_entry(Unit *unit) {
-    if (!unit)
-        return NULL;
+/* A start step failed: tear the service down and fail the unit (Restart= still applies). */
+static void start_failed(ServiceEntry *entry, int status, const char *why) {
+    fprintf(stderr, "[service_manager] Start of %s failed: %s\n", unit_name_or_unknown(entry->unit), why);
+
+    cancel_seq(entry);
+    cancel_source(&entry->start_timer);
+    entry->pending_exit = 0;
+    entry->stopping = 1;
+    entry->mark_failed = 1;
+    entry->start_failure = 1;
+    entry->last_status = status;
+    entry->state = SERVICE_STOPPING;
+
+    if (entry->pid > 0) {
+        /* Wait for the reap (service_manager_reap_status) before running ExecStopPost=. */
+        entry->phase = PHASE_STOP_WAIT;
+        signal_service(entry->unit, entry->pid, SIGKILL);
+        return;
+    }
+    begin_stop_post(entry);
+}
+
+/* ---- stopping ---------------------------------------------------------------- */
+
+static void stop_post_done(void *ud, int failures) {
+    (void)failures;
+    ServiceEntry *entry = ud;
+    entry->seq = NULL;
+    finalize(entry);
+}
+
+static void begin_stop_post(ServiceEntry *entry) {
+    entry->phase = PHASE_STOP_POST;
+
+    char code[16];
+    ExecContext ctx = { 0 };
+    int status = entry->last_status;
+    int success = !entry->mark_failed;
+    if (WIFEXITED(status)) {
+        snprintf(code, sizeof(code), "%d", WEXITSTATUS(status));
+        ctx.exit_code = "exited";
+        ctx.exit_status = code;
+        ctx.service_result = success ? "success" : "exit-code";
+    } else if (WIFSIGNALED(status)) {
+        snprintf(code, sizeof(code), "%d", WTERMSIG(status));
+        ctx.exit_code = "killed";
+        ctx.exit_status = code;
+        ctx.service_result = success ? "success" : "signal";
+    } else {
+        ctx.service_result = success ? "success" : "exit-code";
+    }
+
+    if (entry->pgid <= 0) {                /* never spawned: nothing to clean up */
+        finalize(entry);
+        return;
+    }
+
+    ExecSeq *s = NULL;
+    if (exec_seq_start(entry->unit, &entry->unit->exec_stop_post, "ExecStopPost", stop_timeout_sec(entry->unit),
+                       0, &ctx, stop_post_done, entry, &s) < 0) {
+        finalize(entry);
+        return;
+    }
+    if (s)
+        entry->seq = s;
+}
+
+/* Everything is down: settle the final state, report it, and apply Restart=. */
+static void finalize(ServiceEntry *entry) {
+    int was_start_failure = entry->start_failure;
+    int user_stop = entry->stopping && !entry->start_failure;
+
+    cancel_seq(entry);
+    cancel_source(&entry->start_timer);
+    entry->phase = PHASE_NONE;
+    entry->pid = -1;
+    entry->state = entry->mark_failed ? SERVICE_FAILED : SERVICE_INACTIVE;
+    entry->remain_exited = 0;
+    entry->pending_exit = 0;
+    entry->start_failure = 0;
+    int failed = entry->mark_failed;
+    int stopping = entry->stopping;
+    int status = entry->last_status;
+    entry->mark_failed = 0;
+    entry->stopping = 0;
+
+    fprintf(stderr, "[service_manager] %s is now %s\n", unit_name_or_unknown(entry->unit),
+            service_state_name(entry->state));
+    if (user_stop)
+        fprintf(stderr, "[service_manager] Stopped %s (now %s)\n", unit_name_or_unknown(entry->unit),
+                service_state_name(entry->state));
+
+    emit(entry, was_start_failure ? SERVICE_EVENT_START_FAILED : SERVICE_EVENT_STOPPED);
+
+    /* Restart= applies to unexpected endings and failed starts, never to a requested stop. */
+    (void)failed; (void)stopping;
+    if (!user_stop && entry->phase == PHASE_NONE && entry->state != SERVICE_ACTIVE &&
+        !entry->restart_timer && restart_policy_allows(entry->unit, status))
+        schedule_restart(entry);
+}
+
+/* The main process ended on its own (not because of a stop request or failed start). */
+static void handle_exit(ServiceEntry *entry, int status) {
+    int success = status_is_success(entry->unit, status);
+    entry->last_status = status;
+    entry->pid = -1;
+    entry->mark_failed = success ? 0 : 1;
+    entry->stopping = 0;
+    entry->state = success ? SERVICE_INACTIVE : SERVICE_FAILED;
+    begin_stop_post(entry);
+}
+
+static void stop_exec_done(void *ud, int failures) {
+    (void)failures;
+    ServiceEntry *entry = ud;
+    entry->seq = NULL;
+
+    if (entry->pid <= 0) {                    /* it exited (or never ran) meanwhile */
+        begin_stop_post(entry);
+        return;
+    }
+
+    fprintf(stderr, "[service_manager] Stop requested: sending SIGTERM to %s (PID %d)\n",
+            unit_name_or_unknown(entry->unit), entry->pid);
+    entry->phase = PHASE_STOP_WAIT;
+    signal_service(entry->unit, entry->pid, SIGTERM);
+    arm_timer(entry, &entry->kill_timer, stop_timeout_sec(entry->unit), on_kill_timer);
+}
+
+int service_manager_stop(Unit *unit) {
+    ServiceEntry *entry = find_entry(unit);
+    if (!entry)
+        return 1;
+
+    /* A pending Restart= delay: cancel it. */
+    if (entry->phase == PHASE_NONE && entry->state == SERVICE_STARTING && entry->restart_timer) {
+        cancel_source(&entry->restart_timer);
+        entry->state = SERVICE_INACTIVE;
+        fprintf(stderr, "[service_manager] Cancelled pending restart of %s\n", unit_name_or_unknown(unit));
+        emit(entry, SERVICE_EVENT_STOPPED);
+        return 0;
+    }
+
+    if (entry->phase == PHASE_STOP_PRE || entry->phase == PHASE_STOP_WAIT || entry->phase == PHASE_STOP_POST)
+        return 0;                              /* already on its way down; STOPPED follows */
+
+    if (entry->phase == PHASE_NONE && entry->state != SERVICE_ACTIVE)
+        return 1;
+
+    cancel_seq(entry);
+    cancel_source(&entry->start_timer);
+    entry->pending_exit = 0;
+    entry->stopping = 1;
+    entry->state = SERVICE_STOPPING;
+    entry->phase = PHASE_STOP_PRE;
+
+    ExecContext ctx = { .main_pid = entry->pid };
+    ExecSeq *s = NULL;
+    if (entry->pid > 0 || entry->remain_exited) {
+        if (exec_seq_start(unit, &unit->exec_stop, "ExecStop", stop_timeout_sec(unit), 0, &ctx,
+                           stop_exec_done, entry, &s) < 0)
+            stop_exec_done(entry, 0);
+        else if (s)
+            entry->seq = s;
+    } else {
+        stop_exec_done(entry, 0);
+    }
+    return 0;
+}
+
+/* ---- reaping --------------------------------------------------------------------- */
+
+void service_manager_reap_status(pid_t pid, int status) {
+    if (exec_seq_reap(pid, status))
+        return;
 
     for (size_t i = 0; i < service_count; i++) {
-        if (service_table[i].unit == unit)
-            return &service_table[i];
+        ServiceEntry *entry = &service_table[i];
+        if (entry->pid != pid)
+            continue;
+
+        if (WIFEXITED(status)) {
+            fprintf(stderr, "[service_manager] Reaped %s (PID %d, exit %d)\n",
+                    unit_name_or_unknown(entry->unit), pid, WEXITSTATUS(status));
+        } else if (WIFSIGNALED(status)) {
+            fprintf(stderr, "[service_manager] Reaped %s (PID %d, signal %d)\n",
+                    unit_name_or_unknown(entry->unit), pid, WTERMSIG(status));
+        }
+
+        entry->pid = -1;
+
+        switch (entry->phase) {
+        case PHASE_START_READY:        /* Type=oneshot finished */
+            entry->last_status = status;
+            entry->pending_exit = 1;
+            entry->pending_status = status;
+            start_post(entry);
+            return;
+        case PHASE_START_POST:         /* died while ExecStartPost= runs: decided when it ends */
+            entry->last_status = status;
+            entry->pending_exit = 1;
+            entry->pending_status = status;
+            return;
+        case PHASE_STOP_PRE:           /* exited by itself while ExecStop= runs: continue when it ends */
+            entry->last_status = status;
+            return;
+        case PHASE_STOP_WAIT:
+            if (!entry->start_failure)
+                entry->last_status = status;
+            begin_stop_post(entry);
+            return;
+        case PHASE_STOP_POST:
+        case PHASE_START_PRE:
+            entry->last_status = status;
+            return;
+        case PHASE_NONE:
+        default:
+            handle_exit(entry, status);
+            return;
+        }
     }
-    return NULL;
 }
 
-static int on_restart_timer(sd_event_source *s, uint64_t usec, void *userdata) {
-    (void)usec;
-    RestartJob *job = userdata;
-    ServiceEntry *entry = job ? job->entry : NULL;
-
-    sd_event_source_unref(s);
-    free(job);
-
-    /* Skip if stopped meanwhile, or a manual start already spawned the process. */
-    if (!entry || !entry->unit || entry->stopping || entry->pid > 0)
-        return 0;
-
-    fprintf(stderr, "[service_manager] Restarting %s\n", unit_name_or_unknown(entry->unit));
-    spawn_service(entry);
-    return 0;
+void service_manager_reap(pid_t pid) {
+    service_manager_reap_status(pid, 0);
 }
 
-static void schedule_restart(ServiceEntry *entry) {
-    if (!entry || !entry->unit) {
-        fprintf(stderr, "[service_manager] Cannot schedule restart for a NULL service entry\n");
-        return;
-    }
-
-    int delay = parse_seconds_or_default(entry->unit->restart_sec, sizeof(entry->unit->restart_sec), 1);
-
-    if (!event) {
-        fprintf(stderr, "[service_manager] No event loop available; cannot restart %s\n", unit_name_or_unknown(entry->unit));
-        entry->state = SERVICE_FAILED;
-        return;
-    }
-
-    RestartJob *job = calloc(1, sizeof(*job));
-    if (!job) {
-        fprintf(stderr, "[service_manager] Failed to allocate restart job for %s\n", unit_name_or_unknown(entry->unit));
-        entry->state = SERVICE_FAILED;
-        return;
-    }
-    job->entry = entry;
-
-    uint64_t now;
-    int r = sd_event_now(event, CLOCK_MONOTONIC, &now);
-    if (r < 0) {
-        fprintf(stderr, "[service_manager] Failed to read event clock for restart: %s\n", strerror(-r));
-        free(job);
-        entry->state = SERVICE_FAILED;
-        return;
-    }
-
-    sd_event_source *source = NULL;
-    r = sd_event_add_time(event, &source, CLOCK_MONOTONIC,
-                          now + (uint64_t)delay * 1000000, 0,
-                          on_restart_timer, job);
-    if (r < 0) {
-        fprintf(stderr, "[service_manager] Failed to schedule restart for %s: %s\n",
-                unit_name_or_unknown(entry->unit), strerror(-r));
-        free(job);
-        entry->state = SERVICE_FAILED;
-        return;
-    }
-
-    entry->state = SERVICE_STARTING;
-    fprintf(stderr, "[service_manager] Scheduled restart for %s in %ds\n",
-            unit_name_or_unknown(entry->unit), delay);
-}
+/* ---- public start ------------------------------------------------------------------ */
 
 int service_manager_start(Unit *unit) {
     if (!unit) {
@@ -416,20 +847,18 @@ int service_manager_start(Unit *unit) {
 
     ServiceEntry *entry = find_entry(unit);
     if (entry) {
-        if (entry->pid > 0 && kill(entry->pid, 0) == 0) {
-            fprintf(stderr, "[service_manager] Service %s already running (PID %d), not starting duplicate\n",
-                    unit_name_or_unknown(unit), entry->pid);
-            return 0;
+        if (entry->state == SERVICE_ACTIVE) {
+            fprintf(stderr, "[service_manager] Service %s already active, not starting duplicate\n",
+                    unit_name_or_unknown(unit));
+            return 1;
         }
-
-        if (entry->pid > 0) {
-            fprintf(stderr, "[service_manager] Service %s stale PID %d is gone; marking inactive\n",
-                    unit_name_or_unknown(unit), entry->pid);
-            entry->pid = -1;
+        if (entry->phase == PHASE_START_PRE || entry->phase == PHASE_START_READY || entry->phase == PHASE_START_POST)
+            return 2;
+        if (entry->phase != PHASE_NONE) {
+            fprintf(stderr, "[service_manager] Service %s is still stopping\n", unit_name_or_unknown(unit));
+            return -1;
         }
-        entry->state = SERVICE_INACTIVE;
-        entry->stopping = 0;
-        return spawn_service(entry);
+        return begin_start(entry);
     }
 
     const CoreinitdConfig *config = coreinitd_config_get();
@@ -446,100 +875,12 @@ int service_manager_start(Unit *unit) {
     }
 
     ServiceEntry *new_entry = &service_table[service_count++];
-    *new_entry = (ServiceEntry){
-        .unit = unit,
-        .pid = -1,
-        .state = SERVICE_INACTIVE,
-        .last_status = 0,
-        .restart_count = 0,
-        .stopping = 0
-    };
-
-    return spawn_service(new_entry);
+    *new_entry = (ServiceEntry){ .unit = unit, .pid = -1, .pgid = -1, .kill_pgid = -1,
+                                 .state = SERVICE_INACTIVE, .phase = PHASE_NONE };
+    return begin_start(new_entry);
 }
 
-/* ExecStop=: runs while the main process is still alive, before it is signalled. */
-static void run_exec_stop(ServiceEntry *entry) {
-    if (!entry || !entry->unit || entry->pid <= 0 || entry->unit->exec_stop.count == 0)
-        return;
-    ExecContext ctx = { .main_pid = entry->pid };
-    exec_run_list(entry->unit, &entry->unit->exec_stop, "ExecStop", stop_timeout_sec(entry->unit), 0, &ctx);
-}
-
-/* ExecStopPost=: runs once the main process has been reaped, whatever the outcome. */
-static void run_exec_stop_post(ServiceEntry *entry, int status, int success) {
-    if (!entry || !entry->unit || entry->unit->exec_stop_post.count == 0)
-        return;
-
-    char code[16];
-    ExecContext ctx = { 0 };
-    if (WIFEXITED(status)) {
-        snprintf(code, sizeof(code), "%d", WEXITSTATUS(status));
-        ctx.exit_code = "exited";
-        ctx.exit_status = code;
-        ctx.service_result = success ? "success" : "exit-code";
-    } else if (WIFSIGNALED(status)) {
-        snprintf(code, sizeof(code), "%d", WTERMSIG(status));
-        ctx.exit_code = "killed";
-        ctx.exit_status = code;
-        ctx.service_result = success ? "success" : "signal";
-    } else {
-        ctx.service_result = success ? "success" : "exit-code";
-    }
-    exec_run_list(entry->unit, &entry->unit->exec_stop_post, "ExecStopPost",
-                  stop_timeout_sec(entry->unit), 0, &ctx);
-}
-
-void service_manager_reap_status(pid_t pid, int status) {
-    for (size_t i = 0; i < service_count; i++) {
-        ServiceEntry *entry = &service_table[i];
-        if (entry->pid != pid)
-            continue;
-
-        entry->last_status = status;
-        entry->pid = -1;
-
-        if (entry->stopping) {
-            entry->state = entry->mark_failed ? SERVICE_FAILED : SERVICE_INACTIVE;
-            int was_failed = entry->mark_failed;
-            entry->mark_failed = 0;
-            fprintf(stderr, "[service_manager] Stopped %s (PID %d)\n", unit_name_or_unknown(entry->unit), pid);
-            run_exec_stop_post(entry, status, !was_failed);
-            if (entry->restart_after_stop) {
-                entry->restart_after_stop = 0;
-                entry->stopping = 0;
-                fprintf(stderr, "[service_manager] Starting %s again (restart requested)\n",
-                        unit_name_or_unknown(entry->unit));
-                spawn_service(entry);
-            }
-            return;
-        }
-
-        int success = status_is_success(entry->unit, status);
-        entry->state = success ? SERVICE_INACTIVE : SERVICE_FAILED;
-
-        if (WIFEXITED(status)) {
-            fprintf(stderr, "[service_manager] Reaped %s (PID %d, exit %d, %s)\n",
-                    unit_name_or_unknown(entry->unit), pid, WEXITSTATUS(status), success ? "success" : "failure");
-        } else if (WIFSIGNALED(status)) {
-            fprintf(stderr, "[service_manager] Reaped %s (PID %d, signal %d, %s)\n",
-                    unit_name_or_unknown(entry->unit), pid, WTERMSIG(status), success ? "success" : "failure");
-        } else {
-            fprintf(stderr, "[service_manager] Reaped %s (PID %d)\n", unit_name_or_unknown(entry->unit), pid);
-        }
-
-        run_exec_stop_post(entry, status, success);
-
-        if (restart_policy_allows(entry->unit, status))
-            schedule_restart(entry);
-
-        return;
-    }
-}
-
-void service_manager_reap(pid_t pid) {
-    service_manager_reap_status(pid, 0);
-}
+/* ---- status ---------------------------------------------------------------------- */
 
 void service_manager_status(void) {
     for (size_t i = 0; i < service_count; i++) {
@@ -551,110 +892,14 @@ void service_manager_status(void) {
     }
 }
 
-/* ---- manual control: stop / restart / state text ---------------------- */
-
-typedef struct {
-    ServiceEntry *entry;
-    pid_t pid;
-} KillJob;
-
-static int on_kill_timer(sd_event_source *s, uint64_t usec, void *userdata) {
-    (void)usec;
-    KillJob *job = userdata;
-
-    sd_event_source_unref(s);
-
-    if (job && job->entry && job->pid > 0) {
-        const Unit *unit = job->entry->unit;
-        int process_only = unit && strcasecmp(unit->kill_mode, "process") == 0;
-
-        if (process_only) {
-            /* Only the main PID: skip if it is gone (or already replaced by a newer start). */
-            if (job->entry->pid == job->pid) {
-                fprintf(stderr, "[service_manager] %s did not exit after SIGTERM, sending SIGKILL (PID %d)\n",
-                        unit_name_or_unknown(unit), job->pid);
-                kill(job->pid, SIGKILL);
-            }
-        } else if (kill(-job->pid, 0) == 0) {
-            /* The wrapper may have exited while a child that ignores SIGTERM is still running. */
-            fprintf(stderr, "[service_manager] %s still has processes after SIGTERM, sending SIGKILL to group %d\n",
-                    unit_name_or_unknown(unit), job->pid);
-            kill(-job->pid, SIGKILL);
-        }
-    }
-
-    free(job);
-    return 0;
+int service_manager_is_active(const Unit *unit) {
+    ServiceEntry *e = find_entry((Unit *)unit);
+    return e && e->state == SERVICE_ACTIVE;
 }
 
-/* Escalate to SIGKILL after TimeoutStopSec= (default 5s) if the process is still around. */
-static void schedule_kill(ServiceEntry *entry) {
-    if (!event || !entry || !entry->unit || entry->pid <= 0)
-        return;
-
-    int timeout = parse_seconds_or_default(entry->unit->timeout_stop_sec,
-                                           sizeof(entry->unit->timeout_stop_sec), 5);
-
-    KillJob *job = calloc(1, sizeof(*job));
-    if (!job)
-        return;
-    job->entry = entry;
-    job->pid = entry->pid;
-
-    uint64_t now;
-    if (sd_event_now(event, CLOCK_MONOTONIC, &now) < 0) {
-        free(job);
-        return;
-    }
-
-    sd_event_source *source = NULL;
-    if (sd_event_add_time(event, &source, CLOCK_MONOTONIC,
-                          now + (uint64_t)timeout * 1000000, 0, on_kill_timer, job) < 0) {
-        free(job);
-    }
-}
-
-int service_manager_stop(Unit *unit) {
-    ServiceEntry *entry = find_entry(unit);
-    if (!entry)
-        return 1;
-
-    if (entry->pid > 0) {
-        entry->stopping = 1;
-        entry->state = SERVICE_STOPPING;
-        run_exec_stop(entry);
-        fprintf(stderr, "[service_manager] Stop requested: sending SIGTERM to %s (PID %d)\n",
-                unit_name_or_unknown(unit), entry->pid);
-        signal_service(unit, entry->pid, SIGTERM);
-        schedule_kill(entry);
-        return 0;
-    }
-
-    /* Not running, but a restart may be pending: cancel it. */
-    if (entry->state == SERVICE_STARTING) {
-        entry->stopping = 1;
-        entry->restart_after_stop = 0;
-        entry->state = SERVICE_INACTIVE;
-        fprintf(stderr, "[service_manager] Cancelled pending restart of %s\n", unit_name_or_unknown(unit));
-        return 0;
-    }
-
-    return 1;
-}
-
-int service_manager_restart(Unit *unit) {
-    ServiceEntry *entry = find_entry(unit);
-
-    if (entry && entry->pid > 0) {
-        entry->restart_after_stop = 1;
-        return service_manager_stop(unit);
-    }
-
-    if (entry) {
-        entry->stopping = 0;
-        entry->restart_after_stop = 0;
-    }
-    return service_manager_start(unit);
+int service_manager_is_busy(const Unit *unit) {
+    ServiceEntry *e = find_entry((Unit *)unit);
+    return e && (e->state == SERVICE_ACTIVE || e->phase != PHASE_NONE || e->restart_timer);
 }
 
 int service_manager_state_text(const Unit *unit, char *buf, size_t len, int *active) {
@@ -683,13 +928,19 @@ int service_manager_state_text(const Unit *unit, char *buf, size_t len, int *act
         case SERVICE_ACTIVE:
             if (active)
                 *active = 1;
-            snprintf(buf, len, "active (running), PID %d, %d restart(s)", entry->pid, restarts);
+            if (entry->pid <= 0)
+                snprintf(buf, len, "active (exited), %d restart(s)", restarts);
+            else
+                snprintf(buf, len, "active (running), PID %d, %d restart(s)", entry->pid, restarts);
             break;
         case SERVICE_STOPPING:
             snprintf(buf, len, "deactivating (stopping), PID %d", entry->pid);
             break;
         case SERVICE_STARTING:
-            snprintf(buf, len, "activating (waiting to restart), %d restart(s)%s", restarts, last);
+            if (entry->phase == PHASE_NONE)
+                snprintf(buf, len, "activating (waiting to restart), %d restart(s)%s", restarts, last);
+            else
+                snprintf(buf, len, "activating (starting), PID %d", entry->pid);
             break;
         case SERVICE_FAILED:
             snprintf(buf, len, "failed, %d restart(s)%s", restarts, last);
@@ -703,18 +954,51 @@ int service_manager_state_text(const Unit *unit, char *buf, size_t len, int *act
     return 0;
 }
 
-int service_manager_reload(Unit *unit) {
+/* ---- reload ------------------------------------------------------------------------ */
+
+typedef struct {
+    ServiceEntry *entry;
+    ServiceReloadDone done;
+    void *userdata;
+} ReloadCtx;
+
+static void reload_seq_done(void *ud, int failures) {
+    ReloadCtx *rc = ud;
+    rc->entry->reload_seq = NULL;
+    if (rc->done)
+        rc->done(rc->entry->unit, failures ? -1 : 0, rc->userdata);
+    free(rc);
+}
+
+int service_manager_reload(Unit *unit, ServiceReloadDone done, void *userdata) {
     ServiceEntry *entry = find_entry(unit);
-    if (!entry || entry->pid <= 0)
+    if (!entry || entry->state != SERVICE_ACTIVE || entry->pid <= 0)
         return 1;
     if (unit->exec_reload.count == 0)
         return 2;
+    if (entry->reload_seq)
+        return -1;
+
+    ReloadCtx *rc = calloc(1, sizeof(*rc));
+    if (!rc)
+        return -1;
+    rc->entry = entry;
+    rc->done = done;
+    rc->userdata = userdata;
 
     ExecContext ctx = { .main_pid = entry->pid };
-    if (exec_run_list(unit, &unit->exec_reload, "ExecReload", start_timeout_sec(unit), 1, &ctx) != 0)
+    ExecSeq *s = NULL;
+    if (exec_seq_start(unit, &unit->exec_reload, "ExecReload", start_timeout_sec(unit), 1, &ctx,
+                       reload_seq_done, rc, &s) < 0) {
+        free(rc);
         return -1;
+    }
+    if (s)
+        entry->reload_seq = s;
     return 0;
 }
+
+/* ---- registry / emergency shutdown ---------------------------------------------------- */
 
 static Unit *known_units = NULL;
 static size_t known_count = 0;
@@ -724,157 +1008,14 @@ void service_manager_set_units(Unit *units, size_t count) {
     known_count = count;
 }
 
-static int entry_running(Unit *unit) {
-    ServiceEntry *e = find_entry(unit);
-    return e && e->pid > 0;
+Unit *service_manager_units(size_t *count) {
+    if (count)
+        *count = known_count;
+    return known_units;
 }
 
-int service_manager_start_units(Unit *const *roots, size_t nroots) {
-    size_t n = 0;
-    DependencyItem *plan = dependency_start_plan(known_units, known_count, roots, nroots, &n);
-    if (!plan)
-        return nroots == 0 ? 0 : -1;       /* nothing to start, or out of memory (already logged) */
-
-    unsigned char *failed = calloc(n ? n : 1, 1);
-    if (!failed) {
-        fprintf(stderr, "[service_manager] Out of memory while starting units\n");
-        free(plan);
-        return -1;
-    }
-
-    int any_failed = 0;
-
-    for (size_t i = 0; i < n; i++) {
-        Unit *u = plan[i].unit;
-        const char *name = unit_name_or_unknown(u);
-
-        if (plan[i].broken) {
-            fprintf(stderr, "[service_manager] Not starting %s: %s\n", name, plan[i].reason);
-            failed[i] = any_failed = 1;
-            continue;
-        }
-
-        /* A Requires= dependency that failed to start fails this unit as well. */
-        size_t cursor = 0;
-        char dep_name[UNIT_VALUE_LEN];
-        int dep_failed = 0;
-        while (!dep_failed && dependency_next_name(&u->requires, &cursor, dep_name, sizeof(dep_name))) {
-            Unit *dep = dependency_find(known_units, known_count, dep_name);
-            for (size_t k = 0; dep && k < i; k++)
-                if (plan[k].unit == dep && failed[k]) {
-                    fprintf(stderr, "[service_manager] Not starting %s: required unit %s failed to start\n",
-                            name, dep_name);
-                    dep_failed = 1;
-                }
-        }
-        if (dep_failed) {
-            failed[i] = any_failed = 1;
-            continue;
-        }
-
-        if (entry_running(u))
-            continue;
-        if (service_manager_start(u) != 0)
-            failed[i] = any_failed = 1;
-    }
-
-    free(failed);
-    free(plan);
-    return any_failed ? -1 : 0;
-}
-
-int service_manager_start_unit(Unit *unit) {
-    if (!unit)
-        return -1;
-    if (!known_units) {            /* no registry (e.g. unit tests): plain start */
-        return service_manager_start(unit);
-    }
-
-    Unit *root = unit;
-    if (service_manager_start_units(&root, 1) == 0)
-        return 0;
-
-    /* A failing optional (Wants=) dependency must not fail the requested unit. */
-    return entry_running(unit) ? 0 : -1;
-}
-
-/* Dependents of `unit` in start order (the caller frees *sorted_out). If ordering fails they are
- * returned in discovery order, so a stop/restart still reaches every one of them. */
-static Unit **ordered_dependents(Unit *unit, size_t *n_out) {
-    *n_out = 0;
-    if (!known_units)
-        return NULL;
-
-    size_t n = 0;
-    Unit **deps = dependency_dependents(known_units, known_count, unit, &n);
-    if (!deps)
-        return NULL;
-
-    Unit **sorted = calloc(n, sizeof(*sorted));
-    if (sorted && dependency_sort(deps, n, sorted, NULL) >= 0) {
-        free(deps);
-        *n_out = n;
-        return sorted;
-    }
-
-    free(sorted);
-    *n_out = n;
-    return deps;
-}
-
-int service_manager_stop_unit(Unit *unit) {
-    size_t n = 0;
-    Unit **deps = ordered_dependents(unit, &n);
-
-    /* Dependents go first, in reverse start order. */
-    for (size_t i = n; i-- > 0;) {
-        if (service_manager_stop(deps[i]) == 0)
-            fprintf(stderr, "[service_manager] Stopping %s (depends on %s)\n",
-                    unit_name_or_unknown(deps[i]), unit_name_or_unknown(unit));
-    }
-    free(deps);
-    return service_manager_stop(unit);
-}
-
-int service_manager_restart_unit(Unit *unit) {
-    size_t n = 0;
-    Unit **deps = ordered_dependents(unit, &n);
-
-    int rc = service_manager_restart(unit);
-    for (size_t i = 0; i < n; i++) {
-        if (!entry_running(deps[i]))
-            continue;               /* only restart dependents that are up */
-        fprintf(stderr, "[service_manager] Restarting %s (depends on %s)\n",
-                unit_name_or_unknown(deps[i]), unit_name_or_unknown(unit));
-        service_manager_restart(deps[i]);
-    }
-    free(deps);
-    return rc;
-}
-
-/* Shutdown without ordering (used only when memory for the ordered path is unavailable). */
-static void stop_all_unordered(void) {
-    for (size_t i = 0; i < service_count; i++) {
-        ServiceEntry *entry = &service_table[i];
-        entry->stopping = 1;
-        entry->restart_after_stop = 0;
-        if (entry->pid > 0) {
-            entry->state = SERVICE_STOPPING;
-            signal_service(entry->unit, entry->pid, SIGTERM);
-        }
-    }
-    sleep(1);
-    for (size_t i = 0; i < service_count; i++)
-        if (service_table[i].pid > 0)
-            signal_service(service_table[i].unit, service_table[i].pid, SIGKILL);
-
-    pid_t pid;
-    int status;
-    while ((pid = waitpid(-1, &status, WNOHANG)) > 0)
-        service_manager_reap_status(pid, status);
-    fprintf(stderr, "[service_manager] All services stopped\n");
-}
-
+/* Last-resort teardown that does not need the event loop: cancel everything, SIGTERM every
+ * group, wait briefly, SIGKILL what is left. The orderly path is job_stop_all(). */
 void service_manager_stop_all(void) {
     if (service_count == 0) {
         fprintf(stderr, "[service_manager] No services to stop\n");
@@ -883,95 +1024,55 @@ void service_manager_stop_all(void) {
 
     fprintf(stderr, "[service_manager] Stopping %zu service(s)...\n", service_count);
 
-    /* Reverse dependency order: stop the units that start last first, one level at a time.
-     * Units in the same level are independent and stop in parallel. */
-    size_t n = service_count;
-    Unit **set = calloc(n, sizeof(*set));
-    Unit **sorted = calloc(n, sizeof(*sorted));
-    size_t *level = calloc(n, sizeof(*level));
-    pid_t *pids = calloc(n, sizeof(*pids));
-    Unit **in_level = calloc(n, sizeof(*in_level));
-    size_t max_level = 0;
-
-    if (!set || !sorted || !level || !pids || !in_level) {
-        fprintf(stderr, "[service_manager] Out of memory while ordering shutdown; stopping everything at once\n");
-        free(set); free(sorted); free(level); free(pids); free(in_level);
-        stop_all_unordered();
-        return;
-    }
-
-    for (size_t i = 0; i < n; i++)
-        set[i] = service_table[i].unit;
-    if (dependency_sort(set, n, sorted, level) < 0) {
-        /* Could not order: fall back to a single level in table order. */
-        for (size_t i = 0; i < n; i++) {
-            sorted[i] = set[i];
-            level[i] = 0;
+    for (size_t i = 0; i < service_count; i++) {
+        ServiceEntry *entry = &service_table[i];
+        cancel_seq(entry);
+        if (entry->reload_seq) {
+            exec_seq_cancel(entry->reload_seq);
+            entry->reload_seq = NULL;
         }
-    }
-    for (size_t i = 0; i < n; i++)
-        if (level[i] > max_level) max_level = level[i];
-
-    for (size_t l = max_level + 1; l-- > 0;) {
-        size_t m = 0;
-        int wait_ms = 1000;
-
-        for (size_t i = 0; i < n; i++) {
-            if (level[i] != l) continue;
-            ServiceEntry *entry = find_entry(sorted[i]);
-            if (!entry) continue;
-            entry->stopping = 1;
-            entry->restart_after_stop = 0;
-            if (entry->pid <= 0) continue;
+        cancel_source(&entry->start_timer);
+        cancel_source(&entry->restart_timer);
+        cancel_source(&entry->kill_timer);
+        entry->stopping = 1;
+        entry->phase = PHASE_STOP_WAIT;
+        if (entry->pid > 0) {
             entry->state = SERVICE_STOPPING;
-            run_exec_stop(entry);
-            fprintf(stderr, "[service_manager] Sending SIGTERM to %s (PID %d)\n",
-                    unit_name_or_unknown(entry->unit), entry->pid);
             signal_service(entry->unit, entry->pid, SIGTERM);
-            pids[m] = entry->pid;
-            in_level[m++] = entry->unit;
-            int t = parse_seconds_or_default(entry->unit->timeout_stop_sec,
-                                             sizeof(entry->unit->timeout_stop_sec), 5) * 1000;
-            if (t > wait_ms) wait_ms = t;
         }
+    }
 
-        /* Wait for this level to exit (bounded by the longest TimeoutStopSec in it). */
-        for (int waited = 0; m > 0 && waited <= wait_ms; waited += 20) {
-            pid_t pid;
-            int status;
-            while ((pid = waitpid(-1, &status, WNOHANG)) > 0)
-                service_manager_reap_status(pid, status);
-            int alive = 0;
-            for (size_t i = 0; i < m; i++) {
-                ServiceEntry *e = find_entry(in_level[i]);
-                if (e && e->pid > 0) alive = 1;
-            }
-            if (!alive) break;
-            usleep(20000);
-        }
-
-        /* Anything still alive, or left behind in the process group, gets SIGKILL. */
-        for (size_t i = 0; i < m; i++) {
-            ServiceEntry *entry = find_entry(in_level[i]);
-            if (entry && entry->pid > 0) {
-                fprintf(stderr, "[service_manager] Sending SIGKILL to %s (PID %d)\n",
-                        unit_name_or_unknown(entry->unit), entry->pid);
-                signal_service(entry->unit, entry->pid, SIGKILL);
-            } else if (strcasecmp(in_level[i]->kill_mode, "process") != 0) {
-                kill(-pids[i], SIGKILL);   /* stragglers of an exited wrapper; ESRCH is fine */
-            }
-        }
-
+    for (int waited = 0; waited < 2000; waited += 20) {
         pid_t pid;
         int status;
         while ((pid = waitpid(-1, &status, WNOHANG)) > 0)
-            service_manager_reap_status(pid, status);
+            for (size_t i = 0; i < service_count; i++)
+                if (service_table[i].pid == pid)
+                    service_table[i].pid = -1;
+        int alive = 0;
+        for (size_t i = 0; i < service_count; i++)
+            if (service_table[i].pid > 0)
+                alive = 1;
+        if (!alive)
+            break;
+        usleep(20000);
     }
 
-    free(set);
-    free(sorted);
-    free(level);
-    free(pids);
-    free(in_level);
+    for (size_t i = 0; i < service_count; i++) {
+        ServiceEntry *entry = &service_table[i];
+        if (entry->pid > 0)
+            signal_service(entry->unit, entry->pid, SIGKILL);
+        else if (entry->kill_pgid > 0 && strcasecmp(entry->unit->kill_mode, "process") != 0)
+            kill(-entry->kill_pgid, SIGKILL);     /* stragglers of an exited wrapper */
+        entry->pid = -1;
+        entry->phase = PHASE_NONE;
+        if (entry->state == SERVICE_STOPPING || entry->state == SERVICE_ACTIVE)
+            entry->state = SERVICE_INACTIVE;
+    }
+
+    pid_t pid;
+    int status;
+    while ((pid = waitpid(-1, &status, WNOHANG)) > 0)
+        ;
     fprintf(stderr, "[service_manager] All services stopped\n");
 }

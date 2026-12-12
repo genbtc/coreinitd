@@ -44,6 +44,7 @@ typedef struct {
 } CoreinitdCliOptions;
 
 #include "service_manager.h"
+#include "job.h"
 #include "socket_activation.h"
 #include "timerd.h"
 #include "event_loop.h"
@@ -318,10 +319,10 @@ static int print_unit_details(const char *needle) {
 static int on_run_for_timeout(sd_event_source *s, uint64_t usec, void *userdata) {
     (void)usec;
     (void)userdata;
-    sd_event *loop = sd_event_source_get_event(s);
-    fprintf(stderr, "[coreinitd-main] --run-for-sec timeout reached, leaving event loop\n");
+    fprintf(stderr, "[coreinitd-main] --run-for-sec timeout reached, shutting down\n");
     sd_event_source_unref(s);
-    return sd_event_exit(loop, 0);
+    event_loop_request_shutdown();
+    return 0;
 }
 
 static int schedule_run_for_timeout(int seconds) {
@@ -476,7 +477,7 @@ int main(int argc, char **argv) {
         start_roots[root_count++] = &loaded_units[i];
     }
     if (!cli.no_services && root_count > 0)
-        service_manager_start_units(start_roots, root_count);
+        job_start(start_roots, root_count, NULL, NULL);
 
     // Initialize socket activation
     if (!cli.no_sockets)

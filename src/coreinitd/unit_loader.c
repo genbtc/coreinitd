@@ -151,6 +151,10 @@ static void parse_service_verb(Unit *out, const char *key, const char *val) {
         copy_value(out->timeout_stop_sec, sizeof(out->timeout_stop_sec), val);
     else if (strcasecmp(key, "Type") == 0)
         copy_value(out->type_name, sizeof(out->type_name), val);
+    else if (strcasecmp(key, "RemainAfterExit") == 0)
+        out->remain_after_exit = parse_bool(val);
+    else if (strcasecmp(key, "PIDFile") == 0)
+        copy_value(out->pid_file, sizeof(out->pid_file), val);
     else if (strcasecmp(key, "NotifyAccess") == 0)
         copy_value(out->notify_access, sizeof(out->notify_access), val);
     else if (strcasecmp(key, "Sandbox") == 0) {

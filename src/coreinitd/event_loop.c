@@ -9,6 +9,7 @@
 #include <systemd/sd-event.h>
 #include "event_loop.h"
 #include "service_manager.h"
+#include "job.h"
 
 // Global event loop pointer - accessible to all modules
 sd_event *event = NULL;
@@ -33,12 +34,41 @@ static int on_sigchld(sd_event_source *s, const struct signalfd_siginfo *si, voi
     return 0;
 }
 
+static int shutting_down = 0;
+
+static void on_services_stopped(int ok, void *userdata) {
+    (void)ok;
+    (void)userdata;
+    fprintf(stderr, "[coreinitd-event] All services stopped, leaving event loop\n");
+    if (event)
+        sd_event_exit(event, 0);
+}
+
+/*
+ * Leave the loop gracefully: stop every service through the job engine (dependents first, with
+ * ExecStop=/ExecStopPost= and the stop timeouts) while the loop keeps running, then exit it.
+ * A second request forces the exit at once.
+ */
+void event_loop_request_shutdown(void) {
+    if (!event)
+        return;
+    if (shutting_down) {
+        fprintf(stderr, "[coreinitd-event] Shutdown already in progress; forcing exit\n");
+        sd_event_exit(event, 0);
+        return;
+    }
+    shutting_down = 1;
+    if (job_stop_all(on_services_stopped, NULL) < 0)
+        sd_event_exit(event, 0);
+}
+
 static int on_termination_signal(sd_event_source *s, const struct signalfd_siginfo *si, void *userdata) {
     (void)userdata;
 
-    sd_event *loop = sd_event_source_get_event(s);
-    fprintf(stderr, "[coreinitd-event] Received signal %d, leaving event loop\n", si->ssi_signo);
-    return sd_event_exit(loop, 0);
+    (void)s;
+    fprintf(stderr, "[coreinitd-event] Received signal %d, shutting down\n", si->ssi_signo);
+    event_loop_request_shutdown();
+    return 0;
 }
 
 static int block_signal(int signo) {
