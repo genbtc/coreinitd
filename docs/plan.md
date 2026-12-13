@@ -38,7 +38,8 @@ SIGTERM → kill timer → ExecStopPost), `job.c` (start/stop/restart transactio
 failed `Requires=` propagation, stop waiting for dependents), `Type=exec` and `Type=oneshot`
 (`RemainAfterExit=`), `TimeoutStartSec=` as a start timeout, deferred control-socket replies and
 graceful shutdown (SIGTERM/`--run-for-sec` stop services through the job engine while the loop runs).
-**Still open (next PR):** `Type=notify` (`NOTIFY_SOCKET`), `Type=forking` (`PIDFile=`), `dbus`,
+`Type=forking` landed in 0.21 (`PIDFile=` or process-group guess, subreaper, liveness polling).
+**Still open (next PR):** `Type=notify` (`NOTIFY_SOCKET`), `dbus`,
 socket units' `ExecStartPre=`/`ExecStopPost=`. The original design notes follow.
 
 Today `service_manager_start_units()` is a synchronous loop. To make `After=` mean "ready", starts

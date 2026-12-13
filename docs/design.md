@@ -59,7 +59,7 @@ engine; control-socket `start|stop|restart|reload` keep the connection open unti
 
 Readiness by `Type=`: `simple`/`idle` ready right after the fork; `exec` after a successful
 `execve` (CLOEXEC pipe); `oneshot` when the process exits 0 (`RemainAfterExit=` keeps it "active
-(exited)"). `notify`, `forking` and `dbus` are not implemented yet and behave like `simple`.
+(exited)"). `forking` is ready once the parent exited 0 and the daemon's PID is known (`PIDFile=`, else a process in the service's group); coreinitd sets `PR_SET_CHILD_SUBREAPER` so the daemon's exit arrives as SIGCHLD, with a 500 ms `kill(pid,0)` poll for daemons that are not its children. `notify` and `dbus` are not implemented yet and behave like `simple`.
 
 ## Manager environment
 

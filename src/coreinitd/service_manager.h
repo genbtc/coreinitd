@@ -48,6 +48,7 @@ typedef struct ServiceEntry {
     struct sd_event_source *start_timer;    /* TimeoutStartSec= */
     struct sd_event_source *kill_timer;     /* SIGKILL after TimeoutStopSec= */
     struct sd_event_source *restart_timer;  /* Restart= delay */
+    struct sd_event_source *pid_timer;      /* Type=forking: PIDFile= retry / liveness poll */
 } ServiceEntry;
 
 /* Events reported to the observer (the job engine) as units change state. */

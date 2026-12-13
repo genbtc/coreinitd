@@ -45,6 +45,7 @@ typedef struct {
 
 #include "service_manager.h"
 #include "job.h"
+#include <sys/prctl.h>
 #include "socket_activation.h"
 #include "timerd.h"
 #include "event_loop.h"
@@ -451,6 +452,9 @@ int main(int argc, char **argv) {
         return 0;
     }
 
+    /* Daemons that double-fork get re-parented to us, so their exit is reported through SIGCHLD. */
+    if (prctl(PR_SET_CHILD_SUBREAPER, 1) < 0)
+        perror("prctl(PR_SET_CHILD_SUBREAPER)");
     if (event_loop_init() < 0)
         return 1;
 

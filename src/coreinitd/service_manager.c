@@ -10,6 +10,7 @@
 #include <sys/wait.h>
 #include <signal.h>
 #include <time.h>
+#include <dirent.h>
 #include <fcntl.h>
 #include <systemd/sd-event.h>
 #include "config.h"
@@ -219,17 +220,16 @@ static int start_limit_allows(ServiceEntry *entry) {
  * the whole group is signalled: the `sh -c` wrapper and everything it started die together
  * instead of being left behind. KillMode=process restricts the signal to the main PID.
  */
-static void signal_service(const Unit *unit, pid_t pid, int sig) {
+static void signal_entry(const ServiceEntry *entry, int sig) {
+    pid_t pid = entry->pid;
     if (pid <= 0)
         return;
-
-    if (unit && strcasecmp(unit->kill_mode, "process") == 0) {
+    if (strcasecmp(entry->unit->kill_mode, "process") == 0) {
         kill(pid, sig);
         return;
     }
-
-    /* ESRCH: the group is not set up yet (or is already gone); fall back to the main PID. */
-    if (kill(-pid, sig) < 0 && errno == ESRCH)
+    pid_t pg = entry->pgid > 0 ? entry->pgid : pid;
+    if (kill(-pg, sig) < 0 && errno == ESRCH)
         kill(pid, sig);
 }
 
@@ -250,7 +250,7 @@ static void emit(ServiceEntry *entry, ServiceEvent ev) {
 
 /* ---- types -------------------------------------------------------------- */
 
-typedef enum { TYPE_SIMPLE, TYPE_EXEC, TYPE_ONESHOT } ServiceKind;
+typedef enum { TYPE_SIMPLE, TYPE_EXEC, TYPE_ONESHOT, TYPE_FORKING } ServiceKind;
 
 static ServiceKind service_kind(const Unit *unit) {
     const char *t = unit->type_name;
@@ -260,7 +260,9 @@ static ServiceKind service_kind(const Unit *unit) {
         return TYPE_EXEC;
     if (strcasecmp(t, "oneshot") == 0)
         return TYPE_ONESHOT;
-    if (strcasecmp(t, "forking") == 0 || strcasecmp(t, "notify") == 0 || strcasecmp(t, "dbus") == 0)
+    if (strcasecmp(t, "forking") == 0)
+        return TYPE_FORKING;
+    if (strcasecmp(t, "notify") == 0 || strcasecmp(t, "dbus") == 0)
         fprintf(stderr, "[service_manager] %s: Type=%s is not implemented yet, treating it as Type=simple\n",
                 unit_name_or_unknown(unit), t);
     else
@@ -291,6 +293,7 @@ static void cancel_source(sd_event_source **src) {
 }
 
 static void cancel_seq(ServiceEntry *entry) {
+    cancel_source(&entry->pid_timer);     /* PIDFile= retry / liveness poll */
     if (entry->seq) {
         ExecSeq *s = entry->seq;
         entry->seq = NULL;
@@ -367,10 +370,10 @@ static int on_kill_timer(sd_event_source *s, uint64_t usec, void *userdata) {
     int process_only = strcasecmp(entry->unit->kill_mode, "process") == 0;
 
     if (process_only) {
-        if (entry->pid == pgid) {
+        if (entry->pid > 0) {
             fprintf(stderr, "[service_manager] %s did not exit after SIGTERM, sending SIGKILL (PID %d)\n",
                     unit_name_or_unknown(entry->unit), pgid);
-            kill(pgid, SIGKILL);
+            kill(entry->pid, SIGKILL);
         }
     } else if (kill(-pgid, 0) == 0) {
         fprintf(stderr, "[service_manager] %s still has processes after SIGTERM, sending SIGKILL to group %d\n",
@@ -518,6 +521,133 @@ static int spawn_main(ServiceEntry *entry, ServiceKind kind) {
     return 0;
 }
 
+/* ---- Type=forking ------------------------------------------------------------- */
+
+/* Read PIDFile=. Returns the pid (> 1) of a live process, or -1. */
+static pid_t read_pid_file(const Unit *unit) {
+    if (!unit->pid_file[0])
+        return -1;
+    FILE *f = fopen(unit->pid_file, "r");
+    if (!f)
+        return -1;
+    long v = 0;
+    int ok = fscanf(f, "%ld", &v) == 1;
+    fclose(f);
+    if (!ok || v <= 1 || v > 4194304)
+        return -1;
+    if (kill((pid_t)v, 0) < 0 && errno != EPERM)
+        return -1;
+    return (pid_t)v;
+}
+
+/* No PIDFile=: take a process that is still in the group the parent created. */
+static pid_t guess_group_member(pid_t pgid) {
+    DIR *d = opendir("/proc");
+    if (!d)
+        return -1;
+    pid_t found = -1;
+    struct dirent *de;
+    while ((de = readdir(d))) {
+        char *end;
+        long v = strtol(de->d_name, &end, 10);
+        if (*end || v <= 1 || (pid_t)v == pgid)
+            continue;
+        if (getpgid((pid_t)v) == pgid && (found < 0 || (pid_t)v < found))
+            found = (pid_t)v;
+    }
+    closedir(d);
+    return found;
+}
+
+static int on_pid_poll(sd_event_source *s, uint64_t usec, void *userdata);
+
+/* True if `pid` is a direct child of the manager (so SIGCHLD reports its exit). */
+static int is_our_child(pid_t pid) {
+    char path[64], buf[512];
+    snprintf(path, sizeof(path), "/proc/%d/stat", (int)pid);
+    FILE *f = fopen(path, "r");
+    if (!f)
+        return 0;
+    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+    fclose(f);
+    buf[n] = '\0';
+    char *rp = strrchr(buf, ')');          /* comm may contain spaces and parentheses */
+    int ppid = 0;
+    char state;
+    if (!rp || sscanf(rp + 1, " %c %d", &state, &ppid) != 2)
+        return 0;
+    return ppid == (int)getpid();
+}
+
+/* Poll the daemon's liveness when it is not our child (so no SIGCHLD will tell us). */
+static void arm_pid_poll(ServiceEntry *entry, int ms) {
+    cancel_source(&entry->pid_timer);
+    if (!event)
+        return;
+    uint64_t now;
+    if (sd_event_now(event, CLOCK_MONOTONIC, &now) < 0 ||
+        sd_event_add_time(event, &entry->pid_timer, CLOCK_MONOTONIC, now + (uint64_t)ms * 1000, 0,
+                          on_pid_poll, entry) < 0)
+        entry->pid_timer = NULL;
+}
+
+static void forking_resolve(ServiceEntry *entry);
+
+static int on_pid_poll(sd_event_source *s, uint64_t usec, void *userdata) {
+    (void)usec;
+    ServiceEntry *entry = userdata;
+    sd_event_source_unref(s);
+    entry->pid_timer = NULL;
+
+    if (entry->phase == PHASE_START_READY) {     /* still waiting for PIDFile= to appear */
+        forking_resolve(entry);
+        return 0;
+    }
+    if (entry->state == SERVICE_ACTIVE && entry->pid > 0) {
+        if (kill(entry->pid, 0) < 0 && errno == ESRCH) {
+            fprintf(stderr, "[service_manager] %s (PID %d) is gone\n", unit_name_or_unknown(entry->unit), entry->pid);
+            service_manager_reap_status(entry->pid, SYNTHETIC_FAILURE);
+        } else {
+            arm_pid_poll(entry, 500);
+        }
+    } else if (entry->pid > 0 && entry->phase == PHASE_STOP_WAIT) {
+        if (kill(entry->pid, 0) < 0 && errno == ESRCH)
+            service_manager_reap_status(entry->pid, 0);
+        else
+            arm_pid_poll(entry, 100);
+    }
+    return 0;
+}
+
+/* The forking parent exited successfully: find the daemon, then run ExecStartPost=. */
+static void forking_resolve(ServiceEntry *entry) {
+    pid_t pid = read_pid_file(entry->unit);
+    if (pid < 0 && !entry->unit->pid_file[0])
+        pid = guess_group_member(entry->pgid);
+
+    if (pid < 0) {
+        if (entry->unit->pid_file[0] && event) {
+            arm_pid_poll(entry, 100);            /* the file may still be written; TimeoutStartSec= bounds this */
+            return;
+        }
+        start_failed(entry, SYNTHETIC_FAILURE,
+                     entry->unit->pid_file[0] ? "PIDFile= missing or stale"
+                                              : "forked daemon not found (set PIDFile=)");
+        return;
+    }
+
+    entry->pid = pid;
+    pid_t pg = getpgid(pid);
+    entry->pgid = pg > 0 ? pg : pid;
+    entry->kill_pgid = entry->pgid;
+    fprintf(stderr, "[service_manager] %s forked; main PID is %d\n", unit_name_or_unknown(entry->unit), pid);
+
+    if (!is_our_child(pid))
+        arm_pid_poll(entry, 500);                /* not our child: watch it ourselves */
+
+    start_post(entry);
+}
+
 static void pre_done(void *ud, int failures) {
     ServiceEntry *entry = ud;
     entry->seq = NULL;
@@ -541,6 +671,24 @@ static void pre_done(void *ud, int failures) {
 
     fprintf(stderr, "[service_manager] Started %s (PID %d, start #%d)\n",
             unit_name_or_unknown(entry->unit), entry->pid, entry->restart_count);
+
+    if (kind == TYPE_FORKING && !event) {      /* no loop to reap it: wait here */
+        int status = 0;
+        while (waitpid(entry->pid, &status, 0) < 0 && errno == EINTR)
+            ;
+        entry->pid = -1;
+        entry->last_status = status;
+        entry->phase = PHASE_START_READY;
+        if (!status_is_success(entry->unit, status))
+            start_failed(entry, status, "forking parent failed");
+        else
+            forking_resolve(entry);
+        return;
+    }
+    if (kind == TYPE_FORKING) {
+        entry->phase = PHASE_START_READY;      /* ready when the parent has exited and the daemon is found */
+        return;
+    }
 
     if (kind == TYPE_ONESHOT) {
         entry->phase = PHASE_START_READY;      /* ready when the process has exited */
@@ -620,7 +768,7 @@ static void start_failed(ServiceEntry *entry, int status, const char *why) {
     if (entry->pid > 0) {
         /* Wait for the reap (service_manager_reap_status) before running ExecStopPost=. */
         entry->phase = PHASE_STOP_WAIT;
-        signal_service(entry->unit, entry->pid, SIGKILL);
+        signal_entry(entry, SIGKILL);
         return;
     }
     begin_stop_post(entry);
@@ -729,7 +877,9 @@ static void stop_exec_done(void *ud, int failures) {
     fprintf(stderr, "[service_manager] Stop requested: sending SIGTERM to %s (PID %d)\n",
             unit_name_or_unknown(entry->unit), entry->pid);
     entry->phase = PHASE_STOP_WAIT;
-    signal_service(entry->unit, entry->pid, SIGTERM);
+    signal_entry(entry, SIGTERM);
+    if (!is_our_child(entry->pid))
+        arm_pid_poll(entry, 100);
     arm_timer(entry, &entry->kill_timer, stop_timeout_sec(entry->unit), on_kill_timer);
 }
 
@@ -796,8 +946,15 @@ void service_manager_reap_status(pid_t pid, int status) {
         entry->pid = -1;
 
         switch (entry->phase) {
-        case PHASE_START_READY:        /* Type=oneshot finished */
+        case PHASE_START_READY:        /* Type=oneshot finished / Type=forking parent exited */
             entry->last_status = status;
+            if (service_kind(entry->unit) == TYPE_FORKING) {
+                if (!status_is_success(entry->unit, status))
+                    start_failed(entry, status, "forking parent failed");
+                else
+                    forking_resolve(entry);
+                return;
+            }
             entry->pending_exit = 1;
             entry->pending_status = status;
             start_post(entry);
@@ -1038,7 +1195,7 @@ void service_manager_stop_all(void) {
         entry->phase = PHASE_STOP_WAIT;
         if (entry->pid > 0) {
             entry->state = SERVICE_STOPPING;
-            signal_service(entry->unit, entry->pid, SIGTERM);
+            signal_entry(entry, SIGTERM);
         }
     }
 
@@ -1061,7 +1218,7 @@ void service_manager_stop_all(void) {
     for (size_t i = 0; i < service_count; i++) {
         ServiceEntry *entry = &service_table[i];
         if (entry->pid > 0)
-            signal_service(entry->unit, entry->pid, SIGKILL);
+            signal_entry(entry, SIGKILL);
         else if (entry->kill_pgid > 0 && strcasecmp(entry->unit->kill_mode, "process") != 0)
             kill(-entry->kill_pgid, SIGKILL);     /* stragglers of an exited wrapper */
         entry->pid = -1;
