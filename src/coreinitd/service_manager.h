@@ -40,6 +40,7 @@ typedef struct ServiceEntry {
     int pending_exit;         /* the main process exited while ExecStartPost= was still running */
     int pending_status;
     int start_failure;        /* the current teardown is the result of a failed start */
+    char status_text[128];    /* STATUS= from sd_notify */
     int remain_exited;        /* active (exited): Type=oneshot with RemainAfterExit= */
     pid_t kill_pgid;          /* group the SIGKILL timer cleans up */
 
@@ -74,6 +75,11 @@ int service_manager_start(Unit *unit);
 int service_manager_stop(Unit *unit);
 typedef void (*ServiceReloadDone)(Unit *unit, int rc, void *userdata);
 int service_manager_reload(Unit *unit, ServiceReloadDone done, void *userdata);
+
+/* sd_notify support for Type=notify: path handed to services as $NOTIFY_SOCKET (NULL: unavailable),
+ * and the receiver's hook with the kernel-verified sender PID and the message text. */
+void service_manager_set_notify_path(const char *path);
+void service_manager_notify(pid_t sender, const char *message);
 
 void service_manager_reap(pid_t pid);
 void service_manager_reap_status(pid_t pid, int status);

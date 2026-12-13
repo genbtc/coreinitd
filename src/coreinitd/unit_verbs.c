@@ -71,9 +71,9 @@ static const VerbInfo verbs[] = {
     IMPL(SEC_SERVICE, "TimeoutStopSec", "bounds ExecStop=/ExecStopPost= and the wait before SIGKILL on stop, restart and shutdown"),
     IMPL(SEC_SERVICE, "KillMode", "only `process` is recognised; anything else signals the whole process group (no cgroups yet)"),
     IMPL(SEC_SERVICE, "Socket", "coreinitd-specific link to the activating .socket unit"),
-    PARSED(SEC_SERVICE, "Type", "simple, exec, oneshot, idle, forking honoured; notify, dbus treated as simple (TODO)"),
+    PARSED(SEC_SERVICE, "Type", "simple, exec, oneshot, idle, forking, notify honoured; dbus treated as simple (TODO)"),
     PARSED(SEC_SERVICE, "BusName", "TODO: Type=dbus readiness"),
-    PARSED(SEC_SERVICE, "NotifyAccess", "TODO: sd_notify readiness for Type=notify"),
+    PARSED(SEC_SERVICE, "NotifyAccess", "none|main|all: who may send sd_notify messages for Type=notify (default main)"),
     PARSED(SEC_SERVICE, "Slice", "TODO: cgroups"),
     PARSED(SEC_SERVICE, "AmbientCapabilities", "TODO: sandboxing"),
     PARSED(SEC_SERVICE, "MemoryDenyWriteExecute", "TODO: sandboxing"),
@@ -144,8 +144,8 @@ static const VerbInfo verbs[] = {
     TODO(SEC_SOCKET, "SocketGroup", NULL),
     TODO(SEC_SOCKET, "RemoveOnStop", NULL),
     TODO(SEC_SOCKET, "Symlinks", NULL),
-    TODO(SEC_SOCKET, "ExecStartPre", NULL),
-    TODO(SEC_SOCKET, "ExecStopPost", NULL),
+    IMPL(SEC_SOCKET, "ExecStartPre", "run once before the socket is created; a failure (without '-') means it is not listened on; blocks startup while running"),
+    IMPL(SEC_SOCKET, "ExecStopPost", "run once after the socket is closed at shutdown (blocking, 10s per command)"),
 
     /* ---- [Timer] ---- */
     IMPL(SEC_TIMER, "OnBootSec", NULL),

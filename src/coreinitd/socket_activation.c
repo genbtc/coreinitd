@@ -20,6 +20,7 @@
 #include "config.h"
 #include "spawn_env.h"
 #include "exec_hooks.h"
+#include "exec_hooks.h"
 
 static SocketActivation sockets[COREINITD_MAX_SOCKETS_CAPACITY];
 static size_t socket_count = 0;
@@ -357,6 +358,14 @@ int socket_activation_start(sd_event *event, Unit *units, size_t unit_count) {
             continue;
         }
 
+        /* ExecStartPre= of a socket unit runs once, before the socket is created. It blocks
+         * startup while it runs (this happens before the event loop serves anything). */
+        if (u->exec_start_pre.count > 0 &&
+            exec_run_list(u, &u->exec_start_pre, "ExecStartPre", 90, 1, NULL) > 0) {
+            fprintf(stderr, "[socket_activation] ExecStartPre of %s failed; not listening\n", u->name);
+            continue;
+        }
+
         if (expand_listen_stream(u) < 0)
             continue;
 
@@ -447,6 +456,8 @@ void socket_activation_stop(void) {
                         path, strerror(errno));
             }
         }
+        if (sockets[i].unit && sockets[i].unit->exec_stop_post.count > 0)
+            exec_run_list(sockets[i].unit, &sockets[i].unit->exec_stop_post, "ExecStopPost", 10, 0, NULL);
         sockets[i].unit = NULL;
     }
     socket_count = 0;

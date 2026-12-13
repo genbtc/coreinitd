@@ -1,5 +1,5 @@
 project('coreinitd', 'c',
-  version : '0.21',
+  version : '0.22',
   default_options : ['warning_level=2', 'c_std=gnu11'])
 
 # Single source of truth for the version printed by `coreinitd --version`.
@@ -32,6 +32,7 @@ coreinitd_src = files(
   'src/coreinitd/exec_hooks.c',
   'src/coreinitd/exec_seq.c',
   'src/coreinitd/job.c',
+  'src/coreinitd/notify.c',
   'src/coreinitd/control.c',
   'src/coreinitd/timerd.c',
   'src/helpers/parse_sec-to-int.c'
@@ -40,7 +41,7 @@ coreinitd_src = files(
 # Helper binaries (each has its own main())
 executable('get_unit_info', 'src/helpers/get_unit_info.c')
 executable('listen_fds',    'src/helpers/listen_fds.c', dependencies: libsd)
-executable('notify_ready',  'src/helpers/notify_ready.c', dependencies: libsd)
+notify_ready = executable('notify_ready',  'src/helpers/notify_ready.c', dependencies: libsd)
 executable('sandbox_launch','src/helpers/sandbox_launch.c')
 executable('example-daemon','src/helpers/example-daemon.c', 
   install: true,
@@ -200,6 +201,20 @@ test('forking',
   workdir: meson.project_source_root(),
   timeout: 90,
   depends: coreinitd)
+
+test('socket-exec',
+  find_program('tests/test-socket-exec.sh'),
+  env: {'COREINITD_BIN': coreinitd.full_path()},
+  workdir: meson.project_source_root(),
+  timeout: 90,
+  depends: coreinitd)
+
+test('notify',
+  find_program('tests/test-notify.sh'),
+  env: {'COREINITD_BIN': coreinitd.full_path(), 'COREINITD_NOTIFY_HELPER': notify_ready.full_path()},
+  workdir: meson.project_source_root(),
+  timeout: 90,
+  depends: [coreinitd, notify_ready])
 
 dependency_test = executable('test-dependency',
   'tests/test-dependency.c',

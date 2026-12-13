@@ -39,8 +39,9 @@ failed `Requires=` propagation, stop waiting for dependents), `Type=exec` and `T
 (`RemainAfterExit=`), `TimeoutStartSec=` as a start timeout, deferred control-socket replies and
 graceful shutdown (SIGTERM/`--run-for-sec` stop services through the job engine while the loop runs).
 `Type=forking` landed in 0.21 (`PIDFile=` or process-group guess, subreaper, liveness polling).
-**Still open (next PR):** `Type=notify` (`NOTIFY_SOCKET`), `dbus`,
-socket units' `ExecStartPre=`/`ExecStopPost=`. The original design notes follow.
+`Type=notify` and socket units' `ExecStartPre=`/`ExecStopPost=` landed in 0.22 (`notify.c`).
+**Still open:** `dbus` (`BusName=` watching, possibly never).
+The original design notes follow.
 
 Today `service_manager_start_units()` is a synchronous loop. To make `After=` mean "ready", starts
 become *jobs*:
