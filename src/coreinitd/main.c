@@ -45,6 +45,7 @@ typedef struct {
 
 #include "service_manager.h"
 #include "job.h"
+#include "notify.h"
 #include <sys/prctl.h>
 #include "socket_activation.h"
 #include "timerd.h"
@@ -457,6 +458,8 @@ int main(int argc, char **argv) {
         perror("prctl(PR_SET_CHILD_SUBREAPER)");
     if (event_loop_init() < 0)
         return 1;
+    if (notify_start() < 0)
+        fprintf(stderr, "[coreinitd-main] sd_notify socket unavailable; Type=notify services run as Type=simple\n");
 
     if (cli.timer_fires > 0)
         timerd_exit_after_fires(cli.timer_fires);
@@ -504,6 +507,7 @@ int main(int argc, char **argv) {
     //Stop, Teardown
     control_stop();
     service_manager_stop_all();
+    notify_stop();
     timerd_stop(event);
     socket_activation_stop();
     event_loop_shutdown();

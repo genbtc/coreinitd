@@ -250,7 +250,13 @@ static void emit(ServiceEntry *entry, ServiceEvent ev) {
 
 /* ---- types -------------------------------------------------------------- */
 
-typedef enum { TYPE_SIMPLE, TYPE_EXEC, TYPE_ONESHOT, TYPE_FORKING } ServiceKind;
+typedef enum { TYPE_SIMPLE, TYPE_EXEC, TYPE_ONESHOT, TYPE_FORKING, TYPE_NOTIFY } ServiceKind;
+
+static const char *notify_path = NULL;
+
+void service_manager_set_notify_path(const char *path) {
+    notify_path = path;
+}
 
 static ServiceKind service_kind(const Unit *unit) {
     const char *t = unit->type_name;
@@ -262,7 +268,14 @@ static ServiceKind service_kind(const Unit *unit) {
         return TYPE_ONESHOT;
     if (strcasecmp(t, "forking") == 0)
         return TYPE_FORKING;
-    if (strcasecmp(t, "notify") == 0 || strcasecmp(t, "dbus") == 0)
+    if (strcasecmp(t, "notify") == 0) {
+        if (notify_path)
+            return TYPE_NOTIFY;
+        fprintf(stderr, "[service_manager] %s: no notification socket available, treating Type=notify as Type=simple\n",
+                unit_name_or_unknown(unit));
+        return TYPE_SIMPLE;
+    }
+    if (strcasecmp(t, "dbus") == 0)
         fprintf(stderr, "[service_manager] %s: Type=%s is not implemented yet, treating it as Type=simple\n",
                 unit_name_or_unknown(unit), t);
     else
@@ -481,6 +494,8 @@ static int spawn_main(ServiceEntry *entry, ServiceKind kind) {
             close(pipefd[0]);
         setpgid(0, 0);   /* own process group, so stop/restart can signal the whole service */
         apply_unit_environment(unit);
+        if (kind == TYPE_NOTIFY && notify_path)
+            setenv("NOTIFY_SOCKET", notify_path, 1);
         int err = exec_replace_process(command);
         if (pipefd[1] >= 0) {
             ssize_t w = write(pipefd[1], &err, sizeof(err));
@@ -685,6 +700,10 @@ static void pre_done(void *ud, int failures) {
             forking_resolve(entry);
         return;
     }
+    if (kind == TYPE_NOTIFY) {
+        entry->phase = PHASE_START_READY;      /* ready on READY=1 from the service */
+        return;
+    }
     if (kind == TYPE_FORKING) {
         entry->phase = PHASE_START_READY;      /* ready when the parent has exited and the daemon is found */
         return;
@@ -733,6 +752,7 @@ static int begin_start(ServiceEntry *entry) {
     entry->start_failure = 0;
     entry->pending_exit = 0;
     entry->remain_exited = 0;
+    entry->status_text[0] = '\0';
     entry->pid = -1;
     entry->pgid = -1;
 
@@ -948,6 +968,10 @@ void service_manager_reap_status(pid_t pid, int status) {
         switch (entry->phase) {
         case PHASE_START_READY:        /* Type=oneshot finished / Type=forking parent exited */
             entry->last_status = status;
+            if (service_kind(entry->unit) == TYPE_NOTIFY) {
+                start_failed(entry, status, "exited before sending READY=1");
+                return;
+            }
             if (service_kind(entry->unit) == TYPE_FORKING) {
                 if (!status_is_success(entry->unit, status))
                     start_failed(entry, status, "forking parent failed");
@@ -1088,7 +1112,12 @@ int service_manager_state_text(const Unit *unit, char *buf, size_t len, int *act
             if (entry->pid <= 0)
                 snprintf(buf, len, "active (exited), %d restart(s)", restarts);
             else
+            {
                 snprintf(buf, len, "active (running), PID %d, %d restart(s)", entry->pid, restarts);
+                size_t used = strlen(buf);
+                if (entry->status_text[0] && used + 12 < len)
+                    snprintf(buf + used, len - used, ", status: %s", entry->status_text);
+            }
             break;
         case SERVICE_STOPPING:
             snprintf(buf, len, "deactivating (stopping), PID %d", entry->pid);
@@ -1153,6 +1182,64 @@ int service_manager_reload(Unit *unit, ServiceReloadDone done, void *userdata) {
     if (s)
         entry->reload_seq = s;
     return 0;
+}
+
+/* ---- sd_notify ------------------------------------------------------------------------ */
+
+static int notify_sender_matches(const ServiceEntry *entry, pid_t sender) {
+    const char *access = entry->unit->notify_access;
+    if (strcasecmp(access, "none") == 0)
+        return 0;
+    if (entry->pid == sender)
+        return 1;
+    if (strcasecmp(access, "all") == 0 && entry->pgid > 0 && getpgid(sender) == entry->pgid)
+        return 1;
+    return 0;
+}
+
+void service_manager_notify(pid_t sender, const char *message) {
+    ServiceEntry *entry = NULL;
+    for (size_t i = 0; i < service_count; i++) {
+        ServiceEntry *e = &service_table[i];
+        if (e->unit && strcasecmp(e->unit->type_name, "notify") == 0 && notify_sender_matches(e, sender)) {
+            entry = e;
+            break;
+        }
+    }
+    if (!entry || !message)
+        return;
+
+    char *copy = strdup(message);
+    if (!copy)
+        return;
+    char *save = NULL;
+    for (char *line = strtok_r(copy, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
+        if (strcmp(line, "READY=1") == 0) {
+            if (entry->phase == PHASE_START_READY && entry->pid > 0) {
+                fprintf(stderr, "[service_manager] %s sent READY=1\n", unit_name_or_unknown(entry->unit));
+                start_post(entry);
+            }
+        } else if (strncmp(line, "MAINPID=", 8) == 0) {
+            char *end;
+            long v = strtol(line + 8, &end, 10);
+            if (*end == '\0' && v > 1 && v <= 4194304 && kill((pid_t)v, 0) == 0 &&
+                (entry->state == SERVICE_ACTIVE || entry->phase == PHASE_START_READY ||
+                 entry->phase == PHASE_START_POST)) {
+                entry->pid = (pid_t)v;
+                pid_t pg = getpgid((pid_t)v);
+                if (pg > 0) {
+                    entry->pgid = pg;
+                    entry->kill_pgid = pg;
+                }
+                if (!is_our_child(entry->pid) && entry->state == SERVICE_ACTIVE)
+                    arm_pid_poll(entry, 500);
+                fprintf(stderr, "[service_manager] %s: main PID is now %ld\n", unit_name_or_unknown(entry->unit), v);
+            }
+        } else if (strncmp(line, "STATUS=", 7) == 0) {
+            snprintf(entry->status_text, sizeof(entry->status_text), "%s", line + 7);
+        }
+    }
+    free(copy);
 }
 
 /* ---- registry / emergency shutdown ---------------------------------------------------- */

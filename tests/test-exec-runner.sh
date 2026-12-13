@@ -116,8 +116,13 @@ run status pre-timeout
 echo "$out" | grep -q "failed" || fail "pre-timeout should be failed: $out"
 
 # a failing ExecStartPost= takes the service down
-wait_for "main-post-fail"
-sleep 0.5
+# (the failure kills the service right away, so its own echo may never run: poll the state instead)
+i=0
+while [ $i -lt 50 ]; do
+    run status post-fail
+    echo "$out" | grep -q "failed" && break
+    sleep 0.1; i=$((i + 1))
+done
 run status post-fail
 echo "$out" | grep -q "failed" || fail "post-fail should be failed: $out"
 if ps -eo args | grep -q "[s]leep 60" && run status post-fail && echo "$out" | grep -q "running"; then
