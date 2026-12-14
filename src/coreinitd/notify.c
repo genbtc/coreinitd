@@ -38,18 +38,20 @@ static int on_notify(sd_event_source *s, int fd, uint32_t revents, void *userdat
             continue;                         /* oversized: ignore */
 
         pid_t sender = -1;
+        uid_t sender_uid = (uid_t)-1;
         for (struct cmsghdr *c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c))
             if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_CREDENTIALS &&
                 c->cmsg_len == CMSG_LEN(sizeof(struct ucred))) {
                 struct ucred uc;
                 memcpy(&uc, CMSG_DATA(c), sizeof(uc));
                 sender = uc.pid;
+                sender_uid = uc.uid;
             }
         if (sender <= 0)
             continue;                         /* no credentials: cannot attribute it */
 
         buf[len] = '\0';
-        service_manager_notify(sender, buf);
+        service_manager_notify(sender, sender_uid, buf);
     }
     return 0;
 }

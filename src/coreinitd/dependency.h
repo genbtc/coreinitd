@@ -9,7 +9,8 @@
  *
  * Names in those verbs may be space separated lists and may omit the
  * suffix (bare names mean ".service"). Only the basename is compared.
- * Names ending in ".target" are ignored: coreinitd has no targets.
+ * Targets (.target units, loaded or built in) take part like any unit; a *.target name that no
+ * loaded unit defines is ignored.
  *
  * Ordering only affects *spawn order* (Type=simple has no readiness
  * notification), but it is also used in reverse for shutdown.
@@ -21,10 +22,10 @@ typedef struct {
     char reason[160];    /* human readable explanation when broken */
 } DependencyItem;
 
-/* Find a unit by (possibly suffix-less) name; NULL if unknown or a ".target". */
+/* Find a unit by (possibly suffix-less) name; NULL if unknown. */
 Unit *dependency_find(Unit *units, size_t count, const char *name);
 
-/* 1 when `name` refers to a target, which coreinitd treats as always satisfied. */
+/* 1 when `name` ends in ".target". */
 int dependency_is_target(const char *name);
 
 /*
@@ -35,7 +36,7 @@ int dependency_is_target(const char *name);
 
 /*
  * Build the ordered start plan for `roots` (units inside `units[0..count)`): the roots plus
- * everything they pull in through Requires=/Wants= (services only), sorted so that
+ * everything they pull in through Requires=/Wants= (services and targets), sorted so that
  * After=/Before= is honoured. Ties keep the order of `units`. Cycles are reported on stderr and
  * broken in file order. Missing Requires= units mark the item (and everything requiring it)
  * broken; missing Wants= units only produce a warning.

@@ -1,5 +1,5 @@
 project('coreinitd', 'c',
-  version : '0.22',
+  version : '0.23',
   default_options : ['warning_level=2', 'c_std=gnu11'])
 
 # Single source of truth for the version printed by `coreinitd --version`.
@@ -33,6 +33,7 @@ coreinitd_src = files(
   'src/coreinitd/exec_seq.c',
   'src/coreinitd/job.c',
   'src/coreinitd/notify.c',
+  'src/coreinitd/enable.c',
   'src/coreinitd/control.c',
   'src/coreinitd/timerd.c',
   'src/helpers/parse_sec-to-int.c'
@@ -197,6 +198,13 @@ test('job-engine',
 
 test('forking',
   find_program('tests/test-forking.sh'),
+  env: {'COREINITD_BIN': coreinitd.full_path()},
+  workdir: meson.project_source_root(),
+  timeout: 90,
+  depends: coreinitd)
+
+test('targets',
+  find_program('tests/test-targets.sh'),
   env: {'COREINITD_BIN': coreinitd.full_path()},
   workdir: meson.project_source_root(),
   timeout: 90,

@@ -27,6 +27,7 @@ follows after `TimeoutStopSec=`. `SIGCHLD` is reaped on the event loop.
 | `main.c` | CLI parsing, config + unit loading, start-up plan, event-loop run, ordered teardown. Also the client side of `start/stop/restart/status/*-environment`. |
 | `config.c` | `etc/coreinitd.conf` (`unit_dir`, `max_units`, `max_services`, `max_sockets`), clamped to compiled capacities. |
 | `unit_loader.c` | Bounded unit-file reader (continuations, 4095-byte lines, NUL/overlong rejection) and the per-section verb parsers filling `Unit`. |
+| `enable.c` | Offline `enable`/`disable`/`is-enabled`: manages `<target>.wants/` and `<target>.requires/` symlinks from `[Install]`. `main.c` reads those directories back as implicit `Wants=`/`Requires=` and adds built-in targets on demand. |
 | `unit_verbs.c` | Table of known verbs and their status; drives `--verbose` warnings and `--list-verbs`. Keep it in sync with the parser (the `unit-verbs` test checks). |
 | `dependency.c` | Dependency graph: name resolution, Requires/Wants closure, After/Before topological order with levels, cycle handling, dependents for stop/restart. Heap based, no unit-count limit. |
 | `service_manager.c` | Service table, spawn/reap/restart, start limits, stop and kill escalation, dependency-aware `start_unit/stop_unit/restart_unit`, level-ordered shutdown. |

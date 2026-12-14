@@ -12,6 +12,7 @@ static UnitType infer_unit_type(const char *filename) {
     if (strstr(filename, ".service")) return UNIT_SERVICE;
     if (strstr(filename, ".socket"))  return UNIT_SOCKET;
     if (strstr(filename, ".timer"))   return UNIT_TIMER;
+    if (strstr(filename, ".target"))  return UNIT_TARGET;
     return UNIT_UNKNOWN;
 }
 
@@ -193,6 +194,18 @@ static void parse_install_verb(Unit *out, const char *key, const char *val) {
 
     if (strcasecmp(key, "WantedBy") == 0)
         append_value(&out->wanted_by, val);
+    else if (strcasecmp(key, "RequiredBy") == 0)
+        append_value(&out->required_by, val);
+}
+
+int unit_add_dependency(Unit *unit, int strong, const char *name) {
+    if (!unit || !name || !*name)
+        return -1;
+    UnitStringList *list = strong ? &unit->requires : &unit->wants;
+    if (list->count >= UNIT_LIST_MAX)
+        return -1;
+    append_value(list, name);
+    return 0;
 }
 
 static void parse_timer_verb(Unit *out, const char *key, const char *val) {

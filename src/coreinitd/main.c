@@ -13,6 +13,8 @@
 #include "unit_loader.h"
 #include "unit_verbs.h"
 #include "control.h"
+#include "enable.h"
+#include "dependency.h"
 #include "config.h"
 
 #ifndef PROJECT_VERSION
@@ -27,6 +29,7 @@ typedef struct {
     const char *config_path;
     const char *unit_dir_override;
     const char *drop_in_dir;
+    const char *boot_target;   /* --target: start only this target's closure */
     const char *show_unit;
     int list_units;
     int list_verbs;
@@ -57,6 +60,7 @@ static const char *unit_type_name(UnitType type) {
         case UNIT_SERVICE: return "service";
         case UNIT_SOCKET: return "socket";
         case UNIT_TIMER: return "timer";
+        case UNIT_TARGET: return "target";
         case UNIT_UNKNOWN:
         default: return "unknown";
     }
@@ -72,6 +76,8 @@ static void print_help(const char *argv0) {
     printf("  -V, --version              Show version and exit\n");
     printf("  -c, --config PATH          Read config from PATH (default: %s or COREINITD_CONFIG)\n", COREINITD_DEFAULT_CONFIG_PATH);
     printf("  -u, --unit-dir DIR         Override the configured unit directory\n");
+    printf("      --target NAME          Start only NAME (e.g. default.target) and what it pulls in;\n");
+    printf("                             without it every unit is started (unless a default.target file exists)\n");
     printf("      --drop-in DIR          Load extra unit snippets from DIR after the main unit dir\n");
     printf("      --check                Parse configuration and unit files, then exit\n");
     printf("      --list-units           Parse units and print a compact unit table\n");
@@ -150,6 +156,12 @@ static int parse_cli(int argc, char **argv, CoreinitdCliOptions *opts) {
                 return -1;
             }
             opts->drop_in_dir = argv[i];
+        } else if (strcmp(arg, "--target") == 0) {
+            if (++i >= argc) {
+                fprintf(stderr, "%s requires a target name\n", arg);
+                return -1;
+            }
+            opts->boot_target = argv[i];
         } else if (strcmp(arg, "--show-unit") == 0) {
             if (++i >= argc) {
                 fprintf(stderr, "%s requires a unit name or path\n", arg);
@@ -184,7 +196,7 @@ static int parse_cli(int argc, char **argv, CoreinitdCliOptions *opts) {
                 return -1;
             }
             opts->control_socket = argv[i];
-        } else if (control_is_command(arg)) {
+        } else if (control_is_command(arg) || enable_is_verb(arg)) {
             /* Everything from here on belongs to the command. */
             opts->cmd_argc = argc - i;
             opts->cmd_argv = argv + i;
@@ -360,9 +372,16 @@ static int load_units_from_dir(const char *dir, const char *label) {
 
     struct dirent *ent;
     while ((ent = readdir(d))) {
-        if (!(strstr(ent->d_name, ".service") ||
-            strstr(ent->d_name, ".socket") ||
-            strstr(ent->d_name, ".timer"))) continue;
+        /* Only files named like units; "x.target.wants" directories are read separately. */
+        static const char *const suffixes[] = { ".service", ".socket", ".target", ".timer" };
+        size_t nlen = strlen(ent->d_name);
+        int is_unit_file = 0;
+        for (size_t s = 0; s < sizeof(suffixes) / sizeof(*suffixes); s++) {
+            size_t sl = strlen(suffixes[s]);
+            if (nlen > sl && strcmp(ent->d_name + nlen - sl, suffixes[s]) == 0)
+                is_unit_file = 1;
+        }
+        if (!is_unit_file) continue;
 
         if (unit_count >= config.max_units) {
             fprintf(stderr, "[coreinitd] Unit limit reached (%zu)\n", config.max_units);
@@ -378,6 +397,7 @@ static int load_units_from_dir(const char *dir, const char *label) {
                 case UNIT_SERVICE: type_str = "service"; break;
                 case UNIT_SOCKET: type_str = "socket "; break;
                 case UNIT_TIMER: type_str = "timer  "; break;
+                case UNIT_TARGET: type_str = "target "; break;
                 default: break;
             }
             char target[256];
@@ -394,15 +414,110 @@ static int load_units_from_dir(const char *dir, const char *label) {
     return 0;
 }
 
-static int load_all_units(const char *drop_in_dir) {
+#define BUILTIN_PREFIX "(builtin)/"
+
+static int is_builtin_unit(const Unit *u) {
+    return strncmp(u->name, BUILTIN_PREFIX, strlen(BUILTIN_PREFIX)) == 0;
+}
+
+static int list_mentions(const UnitStringList *list, const char *name) {
+    size_t cursor = 0;
+    char word[UNIT_VALUE_LEN];
+    while (dependency_next_name(list, &cursor, word, sizeof(word)))
+        if (strcmp(word, name) == 0)
+            return 1;
+    return 0;
+}
+
+static int unit_mentions(const Unit *u, const char *name) {
+    return list_mentions(&u->after, name) || list_mentions(&u->before, name) ||
+           list_mentions(&u->requires, name) || list_mentions(&u->wants, name) ||
+           list_mentions(&u->part_of, name) || list_mentions(&u->wanted_by, name) ||
+           list_mentions(&u->required_by, name);
+}
+
+/*
+ * Targets coreinitd knows without a file. One is created only when something refers to it
+ * (After=/Wants=/WantedBy=..., or --target), so the unit table is not filled with unused entries.
+ * Other targets that no file defines (network.target, ...) are simply ignored by the dependency code.
+ */
+static void add_builtin_targets(const char *requested) {
+    static const char *const builtin[] = {
+        "default.target", "basic.target", "sysinit.target", "multi-user.target",
+        "sockets.target", "timers.target", "graphical-session.target", NULL
+    };
+
+    for (size_t b = 0; builtin[b]; b++) {
+        const char *name = builtin[b];
+        if (dependency_find(loaded_units, unit_count, name))
+            continue;                                   /* a unit file defines it */
+
+        int referenced = requested && strcmp(requested, name) == 0;
+        /* ...or a .wants/.requires directory for it exists (handled by the caller via --target / enable) */
+        for (size_t i = 0; i < unit_count && !referenced; i++)
+            referenced = unit_mentions(&loaded_units[i], name);
+        if (!referenced)
+            continue;
+
+        if (unit_count >= config.max_units || unit_count >= COREINITD_MAX_UNITS_CAPACITY) {
+            fprintf(stderr, "[coreinitd] No room for built-in target %s (unit limit)\n", name);
+            continue;
+        }
+        Unit *u = &loaded_units[unit_count++];
+        memset(u, 0, sizeof(*u));
+        u->type = UNIT_TARGET;
+        snprintf(u->name, sizeof(u->name), BUILTIN_PREFIX "%s", name);
+        snprintf(u->description, sizeof(u->description), "built-in target");
+        fprintf(stderr, "[coreinitd] Added built-in target %s\n", name);
+    }
+}
+
+/* <unit>.wants/ and <unit>.requires/ directories hold links created by `coreinitd enable`:
+ * every entry is an implicit Wants=/Requires= of <unit>. */
+static void load_dependency_dir(Unit *u, const char *dir, int strong) {
+    const char *base = strrchr(u->name, '/');
+    base = base ? base + 1 : u->name;
+
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/%s.%s", dir, base, strong ? "requires" : "wants");
+    DIR *d = opendir(path);
+    if (!d)
+        return;
+
+    struct dirent *ent;
+    while ((ent = readdir(d))) {
+        if (ent->d_name[0] == '.')
+            continue;
+        if (unit_add_dependency(u, strong, ent->d_name) < 0) {
+            fprintf(stderr, "[coreinitd] %s: too many entries in %s, ignoring %s\n", base, path, ent->d_name);
+            continue;
+        }
+        fprintf(stderr, "[coreinitd] %s %s %s (from %s)\n", base, strong ? "requires" : "wants", ent->d_name, path);
+    }
+    closedir(d);
+}
+
+static void load_dependency_dirs(const char *drop_in_dir) {
+    for (size_t i = 0; i < unit_count; i++) {
+        for (int strong = 0; strong < 2; strong++) {
+            load_dependency_dir(&loaded_units[i], config.unit_dir, strong);
+            if (drop_in_dir && drop_in_dir[0])
+                load_dependency_dir(&loaded_units[i], drop_in_dir, strong);
+        }
+    }
+}
+
+static int load_all_units(const char *drop_in_dir, const char *requested_target) {
     unit_count = 0;
 
     if (load_units_from_dir(config.unit_dir, "main") < 0)
         return -1;
 
-    if (drop_in_dir && drop_in_dir[0])
-        return load_units_from_dir(drop_in_dir, "drop-in");
+    if (drop_in_dir && drop_in_dir[0] && load_units_from_dir(drop_in_dir, "drop-in") < 0)
+        return -1;
 
+    add_builtin_targets(requested_target);
+    load_dependency_dirs(drop_in_dir);
     return 0;
 }
 
@@ -417,6 +532,16 @@ int main(int argc, char **argv) {
     if (cli.list_verbs) {
         unit_verbs_print_table(stdout);
         return 0;
+    }
+
+    if (cli.cmd_argc > 0 && enable_is_verb(cli.cmd_argv[0])) {
+        /* Offline verbs: they edit the unit directory, no daemon needed. */
+        const char *config_path = cli.config_path ? cli.config_path : coreinitd_config_path();
+        if (coreinitd_config_load(config_path, &config) < 0)
+            return 1;
+        if (cli.unit_dir_override)
+            snprintf(config.unit_dir, sizeof(config.unit_dir), "%s", cli.unit_dir_override);
+        return enable_command(config.unit_dir, cli.cmd_argc, cli.cmd_argv);
     }
 
     if (cli.cmd_argc > 0)
@@ -436,7 +561,7 @@ int main(int argc, char **argv) {
             config.unit_dir, config.max_units, config.max_services, config.max_sockets);
 
     // Parses and loads .service, .socket, .timer files
-    if (load_all_units(cli.drop_in_dir) < 0)
+    if (load_all_units(cli.drop_in_dir, cli.boot_target) < 0)
         return 1;
 
     if (cli.list_units) {
@@ -471,7 +596,27 @@ int main(int argc, char **argv) {
     service_manager_set_units(loaded_units, unit_count);
     Unit *start_roots[COREINITD_MAX_UNITS_CAPACITY];
     size_t root_count = 0;
-    for (size_t i = 0; i < unit_count; i++) {
+
+    /* --target NAME, or a default.target file in the unit directory: boot only that closure.
+     * Otherwise (legacy behaviour) every service that is not socket/timer-activated is a root. */
+    Unit *boot_target = NULL;
+    if (cli.boot_target) {
+        boot_target = dependency_find(loaded_units, unit_count, cli.boot_target);
+        if (!boot_target || boot_target->type != UNIT_TARGET) {
+            fprintf(stderr, "[coreinitd-main] --target %s: no such target\n", cli.boot_target);
+            return 1;
+        }
+    } else {
+        Unit *def = dependency_find(loaded_units, unit_count, "default.target");
+        if (def && !is_builtin_unit(def))
+            boot_target = def;
+    }
+    if (boot_target) {
+        fprintf(stderr, "[coreinitd-main] Booting to %s\n", boot_target->name);
+        start_roots[root_count++] = boot_target;
+    }
+
+    for (size_t i = 0; !boot_target && i < unit_count; i++) {
         if (loaded_units[i].type != UNIT_SERVICE)
             continue;
 

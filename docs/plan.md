@@ -79,7 +79,9 @@ Design notes already exist: `socket_fd_passing.md` and `design_accept_yes.md`. P
 - Tests: use `src/helpers/listen_fds`; a service that echoes through the passed socket; two sockets
   to one service; `Accept=yes` with concurrent clients.
 
-### 4. Targets and `WantedBy=`
+### 4. Targets and `WantedBy=` - DONE (0.23)
+
+Implemented as described below, except: the default boot stays "start every service" unless `--target` is given or a `default.target` file exists (so existing unit directories keep working); built-in targets are created on demand, and undefined targets such as `network.target` are still ignored.
 
 - `UNIT_TARGET` unit type loaded from `.target` files, plus a small built-in set (`default.target`,
   `basic.target`, `sockets.target`, `timers.target`, `graphical-session.target`) so the sample units'
