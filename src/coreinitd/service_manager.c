@@ -1197,7 +1197,7 @@ static int notify_sender_matches(const ServiceEntry *entry, pid_t sender) {
     return 0;
 }
 
-void service_manager_notify(pid_t sender, const char *message) {
+void service_manager_notify(pid_t sender, uid_t sender_uid, const char *message) {
     ServiceEntry *entry = NULL;
     for (size_t i = 0; i < service_count; i++) {
         ServiceEntry *e = &service_table[i];
@@ -1205,6 +1205,27 @@ void service_manager_notify(pid_t sender, const char *message) {
             entry = e;
             break;
         }
+    }
+    /*
+     * A short-lived helper (systemd-notify style) can be gone before its datagram is handled, so its
+     * PID can no longer be attributed to a service. Accept such a message only when it is
+     * unambiguous: the sender really vanished, runs as the manager's user (or root), and exactly one
+     * NotifyAccess=all Type=notify service is still waiting for READY=1.
+     */
+    if (!entry && message && kill(sender, 0) < 0 && errno == ESRCH &&
+        (sender_uid == geteuid() || sender_uid == 0)) {
+        ServiceEntry *only = NULL;
+        int candidates = 0;
+        for (size_t i = 0; i < service_count; i++) {
+            ServiceEntry *e = &service_table[i];
+            if (e->unit && strcasecmp(e->unit->type_name, "notify") == 0 &&
+                strcasecmp(e->unit->notify_access, "all") == 0 && e->phase == PHASE_START_READY) {
+                only = e;
+                candidates++;
+            }
+        }
+        if (candidates == 1)
+            entry = only;
     }
     if (!entry || !message)
         return;

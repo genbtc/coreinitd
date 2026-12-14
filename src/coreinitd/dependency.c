@@ -44,7 +44,7 @@ static int name_matches(const Unit *u, const char *name) {
 }
 
 Unit *dependency_find(Unit *units, size_t count, const char *name) {
-    if (!units || !name || !*name || dependency_is_target(name))
+    if (!units || !name || !*name)
         return NULL;
     for (size_t i = 0; i < count; i++)
         if (name_matches(&units[i], name))
@@ -64,6 +64,9 @@ static int list_names(const UnitStringList *list, const Unit *u) {
 int dependency_orders_before(const Unit *first, const Unit *second) {
     if (!first || !second || first == second)
         return 0;
+    /* A target is reached only after the units it requires/wants. */
+    if (second->type == UNIT_TARGET && (list_names(&second->requires, first) || list_names(&second->wants, first)))
+        return 1;
     return list_names(&second->after, first) || list_names(&first->before, second);
 }
 
@@ -99,8 +102,6 @@ int dependency_next_name(const UnitStringList *list, size_t *cursor, char *name,
 
 /* Index of the first member of set[0..n) that `name` refers to, or -1. */
 static long resolve_in_set(Unit *const *set, size_t n, const char *name) {
-    if (dependency_is_target(name))
-        return -1;
     for (size_t i = 0; i < n; i++)
         if (name_matches(set[i], name))
             return (long)i;
@@ -160,6 +161,26 @@ int dependency_sort(Unit *const *set, size_t n, Unit **out, size_t *level) {
                 if (j < 0 || (size_t)j == i)
                     continue;
                 if (add_edge(&edges, &nedges, &edge_cap, pass ? i : (size_t)j, pass ? (size_t)j : i) != 0) {
+                    oom("collecting ordering edges");
+                    rc = -1;
+                    break;
+                }
+            }
+        }
+    }
+    /* A target comes after every member of the set it requires or wants. */
+    for (size_t i = 0; i < n && rc == 0; i++) {
+        if (set[i]->type != UNIT_TARGET)
+            continue;
+        for (int pass = 0; pass < 2 && rc == 0; pass++) {
+            const UnitStringList *list = pass ? &set[i]->wants : &set[i]->requires;
+            size_t cursor = 0;
+            char name[UNIT_VALUE_LEN];
+            while (dependency_next_name(list, &cursor, name, sizeof(name))) {
+                long j = resolve_in_set(set, n, name);
+                if (j < 0 || (size_t)j == i)
+                    continue;
+                if (add_edge(&edges, &nedges, &edge_cap, (size_t)j, i) != 0) {
                     oom("collecting ordering edges");
                     rc = -1;
                     break;
@@ -265,7 +286,7 @@ DependencyItem *dependency_start_plan(Unit *units, size_t count, Unit *const *ro
         if (roots[i])
             add_unique(set, &n, roots[i]);
 
-    /* Pull in the Requires=/Wants= closure (services only; sockets/timers set themselves up). */
+    /* Pull in the Requires=/Wants= closure (services and targets; sockets/timers set themselves up). */
     for (size_t i = 0; i < n; i++) {
         Unit *u = set[i];
         for (int strong = 1; strong >= 0; strong--) {
@@ -273,8 +294,9 @@ DependencyItem *dependency_start_plan(Unit *units, size_t count, Unit *const *ro
             size_t cursor = 0;
             char name[UNIT_VALUE_LEN];
             while (dependency_next_name(list, &cursor, name, sizeof(name))) {
-                if (dependency_is_target(name)) continue;
                 Unit *dep = dependency_find(units, count, name);
+                if (!dep && dependency_is_target(name))
+                    continue;           /* a target nobody defined: ignored, like a missing optional target */
                 if (!dep) {
                     fprintf(stderr, "[dependency] %s=%s of %s: no such unit%s\n",
                             strong ? "Requires" : "Wants", name, base_of(u->name),
@@ -285,7 +307,7 @@ DependencyItem *dependency_start_plan(Unit *units, size_t count, Unit *const *ro
                     }
                     continue;
                 }
-                if (dep != u && dep->type == UNIT_SERVICE)
+                if (dep != u && (dep->type == UNIT_SERVICE || dep->type == UNIT_TARGET))
                     add_unique(set, &n, dep);
             }
         }

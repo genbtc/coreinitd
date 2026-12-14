@@ -37,7 +37,7 @@ int main(void) {
     expect_class("ExecStartPre", UNIT_SECTION_SERVICE, "ExecStartPre", VERB_CLASS_OK);
     expect_class("Type", UNIT_SECTION_SERVICE, "Type", VERB_CLASS_PARSED_ONLY);
     expect_class("SocketMode", UNIT_SECTION_SOCKET, "SocketMode", VERB_CLASS_PARSED_ONLY);
-    expect_class("WantedBy", UNIT_SECTION_INSTALL, "WantedBy", VERB_CLASS_PARSED_ONLY);
+    expect_class("WantedBy", UNIT_SECTION_INSTALL, "WantedBy", VERB_CLASS_OK);
 
     /* Real systemd verbs not parsed yet, including prefix patterns. */
     expect_class("User", UNIT_SECTION_SERVICE, "User", VERB_CLASS_UNIMPLEMENTED);
@@ -83,7 +83,7 @@ int main(void) {
         { UNIT_SECTION_SOCKET, "ExecStartPost" }, { UNIT_SECTION_SOCKET, "FileDescriptorName" },
         { UNIT_SECTION_SOCKET, "ListenStream" }, { UNIT_SECTION_SOCKET, "Service" },
         { UNIT_SECTION_SOCKET, "SocketMode" },
-        { UNIT_SECTION_INSTALL, "WantedBy" },
+        { UNIT_SECTION_INSTALL, "WantedBy" }, { UNIT_SECTION_INSTALL, "RequiredBy" },
         { UNIT_SECTION_TIMER, "OnBootSec" }, { UNIT_SECTION_TIMER, "OnUnitActiveSec" },
         { UNIT_SECTION_TIMER, "Unit" },
     };

@@ -71,9 +71,21 @@ static int requires_failed(const Txn *t, size_t i) {
     return 0;
 }
 
+/* A target has no process: it is "running" once its start job reached it. */
+static int unit_busy(const Unit *u) {
+    return u->type == UNIT_TARGET ? u->target_active : service_manager_is_busy(u);
+}
+
 static void launch(Txn *t, size_t i) {
     Item *it = &t->items[i];
     it->state = ITEM_RUNNING;       /* before the call: the event may arrive synchronously */
+
+    if (it->unit->type == UNIT_TARGET) {
+        it->unit->target_active = t->kind == TXN_START;
+        fprintf(stderr, "[job] Target %s is now %s\n", uname(it->unit), it->unit->target_active ? "active" : "inactive");
+        it->state = ITEM_OK;
+        return;
+    }
 
     if (t->kind == TXN_START) {
         int r = service_manager_start(it->unit);
@@ -329,7 +341,7 @@ static Txn *stop_txn_for(Unit *const *targets, size_t ntargets, int with_depende
                 dup = 0;
                 for (size_t i = 0; i < n; i++)
                     if (t->items[i].unit == u) dup = 1;
-                if (!dup && service_manager_is_busy(u)) {
+                if (!dup && unit_busy(u)) {
                     t->items[n].unit = u;
                     n++;
                 }
@@ -418,7 +430,7 @@ int job_stop_all(JobDone done, void *userdata) {
     if (!set)
         return -1;
     for (size_t i = 0; known && i < count; i++)
-        if (known[i].type == UNIT_SERVICE && service_manager_is_busy(&known[i]))
+        if ((known[i].type == UNIT_SERVICE || known[i].type == UNIT_TARGET) && unit_busy(&known[i]))
             set[n++] = &known[i];
 
     Txn *t = n ? txn_new(TXN_STOP, n, done, userdata) : NULL;

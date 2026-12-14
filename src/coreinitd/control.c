@@ -185,6 +185,7 @@ static const char *type_name(const Unit *u) {
         case UNIT_SERVICE: return "service";
         case UNIT_SOCKET:  return "socket";
         case UNIT_TIMER:   return "timer";
+        case UNIT_TARGET:  return "target";
         default:           return "unknown";
     }
 }
@@ -202,6 +203,9 @@ static void unit_state_text(const Unit *u, char *buf, size_t len, int *active) {
         } else {
             snprintf(buf, len, "inactive (not listening)");
         }
+    } else if (u->type == UNIT_TARGET) {
+        *active = u->target_active;
+        snprintf(buf, len, u->target_active ? "active" : "inactive (dead)");
     } else if (u->type == UNIT_TIMER) {
         snprintf(buf, len, "loaded (timer for %s)", u->timer_unit[0] ? u->timer_unit : "?");
     } else {
@@ -244,7 +248,7 @@ static int deferred_reply(const Deferred *d, Reply *r) {
     char state[160];
     int active = 0;
     const char *name = base_name(d->unit->name);
-    service_manager_state_text(d->unit, state, sizeof(state), &active);
+    unit_state_text(d->unit, state, sizeof(state), &active);
 
     if (strcmp(d->verb, "reload") == 0) {
         if (d->ok) { say(r, "Reloaded %s\n", name); return 0; }
@@ -318,8 +322,8 @@ static int cmd_start_stop_restart(Reply *r, const char *verb, const char *name) 
         return CONTROL_STATUS_NO_SUCH_UNIT;
     }
 
-    if (u->type != UNIT_SERVICE) {
-        say(r, "%s: %s is a %s unit; only services can be started or stopped at runtime "
+    if (u->type != UNIT_SERVICE && u->type != UNIT_TARGET) {
+        say(r, "%s: %s is a %s unit; only services and targets can be started or stopped at runtime "
                "(sockets and timers are set up when the daemon starts)\n",
             verb, base_name(u->name), type_name(u));
         return 1;
@@ -329,13 +333,14 @@ static int cmd_start_stop_restart(Reply *r, const char *verb, const char *name) 
     int active = 0;
 
     if (strcmp(verb, "start") == 0) {
-        service_manager_state_text(u, state, sizeof(state), &active);
+        unit_state_text(u, state, sizeof(state), &active);
         if (active) {
             say(r, "%s is already running: %s\n", base_name(u->name), state);
             return 0;
         }
     } else if (strcmp(verb, "stop") == 0) {
-        if (!service_manager_is_busy(u)) {
+        unit_state_text(u, state, sizeof(state), &active);
+        if (!active && !(u->type == UNIT_SERVICE && service_manager_is_busy(u))) {
             say(r, "%s is not running\n", base_name(u->name));
             return 0;
         }

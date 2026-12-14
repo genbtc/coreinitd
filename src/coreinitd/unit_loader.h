@@ -11,6 +11,7 @@ typedef enum {
     UNIT_SERVICE,
     UNIT_SOCKET,
     UNIT_TIMER,
+    UNIT_TARGET,
     UNIT_UNKNOWN
 } UnitType;
 
@@ -91,11 +92,19 @@ typedef struct {
 
     // [Install] verbs
     UnitStringList wanted_by;
+    UnitStringList required_by;
+
+    // Runtime state of a .target unit (targets have no process): 1 once a start job reached it.
+    int target_active;
 
 	// Service->Socket Activation (if `.socket` is a reference to another unit)
     char socket_unit[128];     // Name of .socket unit linked from a .service
 } Unit;
 
 int load_unit(const char *path, Unit *out);
+
+/* Add an implicit Wants= (strong == 0) or Requires= (strong != 0) entry, as read from a
+ * <unit>.wants/ or <unit>.requires/ directory. Returns 0, or -1 when the list is full. */
+int unit_add_dependency(Unit *unit, int strong, const char *name);
 
 #endif

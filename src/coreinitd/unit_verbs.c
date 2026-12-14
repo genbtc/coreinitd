@@ -38,8 +38,8 @@ static const VerbInfo verbs[] = {
     IMPL(SEC_UNIT, "StartLimitBurst", "lifetime cap on starts; no interval window yet"),
     IMPL(SEC_UNIT, "After", "start order of services (spawn order; Type=simple has no readiness) and reverse stop order"),
     IMPL(SEC_UNIT, "Before", "same as After= with the units swapped"),
-    IMPL(SEC_UNIT, "Requires", "pulled in on start; a missing/failed Requires= fails the unit; stop/restart propagates to dependents; *.target ignored"),
-    IMPL(SEC_UNIT, "Wants", "pulled in on start; missing or failing units are only a warning; *.target ignored"),
+    IMPL(SEC_UNIT, "Requires", "pulled in on start; a missing/failed Requires= fails the unit; stop/restart propagates to dependents; unknown targets are ignored, built-in/loaded .target units are started"),
+    IMPL(SEC_UNIT, "Wants", "pulled in on start; missing or failing units are only a warning; unknown targets are ignored"),
     IMPL(SEC_UNIT, "PartOf", "stop/restart of the named service propagates to this one"),
     PARSED(SEC_UNIT, "StartLimitIntervalSec", "the burst limit has no time window yet (TODO: interval-based start limiting)"),
     TODO(SEC_UNIT, "BindsTo", "TODO: stop this unit when the bound unit stops"),
@@ -162,8 +162,8 @@ static const VerbInfo verbs[] = {
     TODO(SEC_TIMER, "RemainAfterElapse", NULL),
 
     /* ---- [Install] ---- */
-    PARSED(SEC_INSTALL, "WantedBy", "there is no enable/disable or target support (TODO)"),
-    TODO(SEC_INSTALL, "RequiredBy", NULL),
+    IMPL(SEC_INSTALL, "WantedBy", "used by `coreinitd enable|disable` to create <target>.wants/ links (the verb itself is not read at boot)"),
+    IMPL(SEC_INSTALL, "RequiredBy", "used by `coreinitd enable|disable` to create <target>.requires/ links"),
     TODO(SEC_INSTALL, "Alias", NULL),
     TODO(SEC_INSTALL, "Also", NULL),
     TODO(SEC_INSTALL, "DefaultInstance", NULL),
