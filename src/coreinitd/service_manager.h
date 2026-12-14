@@ -60,7 +60,17 @@ typedef enum {
 } ServiceEvent;
 
 typedef void (*ServiceObserver)(Unit *unit, ServiceEvent event, void *userdata);
+/* Register an observer (up to 4; registering the same function twice keeps one). */
 void service_manager_set_observer(ServiceObserver fn, void *userdata);
+#define service_manager_add_observer service_manager_set_observer
+
+/*
+ * Socket activation hook: before a service is forked the manager asks which listening sockets
+ * belong to it. Up to `max` descriptors (and their FileDescriptorName= names) are returned; the
+ * child gets them as fds 3.. with LISTEN_PID/LISTEN_FDS/LISTEN_FDNAMES set.
+ */
+typedef int (*ServiceFdProvider)(const Unit *service, int *fds, const char **names, int max);
+void service_manager_set_fd_provider(ServiceFdProvider fn);
 
 /*
  * Start and stop are asynchronous state machines driven by the event loop; the job engine

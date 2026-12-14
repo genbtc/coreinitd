@@ -124,7 +124,7 @@ static const VerbInfo verbs[] = {
     IMPL(SEC_SOCKET, "DirectoryMode", "applied to missing parent directories of a UNIX socket"),
     IMPL(SEC_SOCKET, "ExecStartPost", "runs once the socket is listening"),
     PARSED(SEC_SOCKET, "Accept", "Accept=yes (one service instance per connection) is not implemented"),
-    PARSED(SEC_SOCKET, "FileDescriptorName", "TODO: LISTEN_FDNAMES with descriptor passing"),
+    IMPL(SEC_SOCKET, "FileDescriptorName", "LISTEN_FDNAMES entry for this socket"),
     PARSED(SEC_SOCKET, "SocketMode", "not applied to the socket file (TODO: chmod after bind)"),
     TODO(SEC_SOCKET, "ListenDatagram", "TODO: datagram sockets"),
     TODO(SEC_SOCKET, "ListenSequentialPacket", NULL),

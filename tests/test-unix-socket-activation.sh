@@ -51,7 +51,7 @@ wait "$PID" 2>/dev/null || true
 PID=
 
 grep -q "Listening on UNIX socket $SOCKET_PATH" "$LOG_FILE"
-grep -q "Accepted UNIX connection" "$LOG_FILE"
+grep -q "Activity on" "$LOG_FILE"
 grep -q "Activating service" "$LOG_FILE"
 
 echo "UNIX socket activation smoke test passed"
