@@ -235,17 +235,36 @@ static void signal_entry(const ServiceEntry *entry, int sig) {
 
 /* ---- observer ---------------------------------------------------------- */
 
-static ServiceObserver observer_fn = NULL;
-static void *observer_ud = NULL;
+#define MAX_OBSERVERS 4
+static struct { ServiceObserver fn; void *ud; } observers[MAX_OBSERVERS];
+static size_t observer_count = 0;
 
 void service_manager_set_observer(ServiceObserver fn, void *userdata) {
-    observer_fn = fn;
-    observer_ud = userdata;
+    for (size_t i = 0; i < observer_count; i++)
+        if (observers[i].fn == fn) {
+            observers[i].ud = userdata;
+            return;
+        }
+    if (fn && observer_count < MAX_OBSERVERS) {
+        observers[observer_count].fn = fn;
+        observers[observer_count].ud = userdata;
+        observer_count++;
+    } else if (fn) {
+        fprintf(stderr, "[service_manager] Too many observers\n");
+    }
+}
+
+static ServiceFdProvider fd_provider = NULL;
+
+void service_manager_set_fd_provider(ServiceFdProvider fn) {
+    fd_provider = fn;
 }
 
 static void emit(ServiceEntry *entry, ServiceEvent ev) {
-    if (observer_fn && entry && entry->unit)
-        observer_fn(entry->unit, ev, observer_ud);
+    if (!entry || !entry->unit)
+        return;
+    for (size_t i = 0; i < observer_count; i++)
+        observers[i].fn(entry->unit, ev, observers[i].ud);
 }
 
 /* ---- types -------------------------------------------------------------- */
@@ -488,12 +507,50 @@ static int spawn_main(ServiceEntry *entry, ServiceKind kind) {
         return -1;
     }
 
+    /* Sockets held for this service by socket activation (LISTEN_FDS protocol). */
+    enum { MAX_LISTEN_FDS = 16 };
+    int listen_fds[MAX_LISTEN_FDS];
+    const char *listen_names[MAX_LISTEN_FDS];
+    int n_listen = fd_provider ? fd_provider(unit, listen_fds, listen_names, MAX_LISTEN_FDS) : 0;
+    if (n_listen < 0 || n_listen > MAX_LISTEN_FDS)
+        n_listen = 0;
+    char listen_name_list[MAX_LISTEN_FDS * 66] = "";
+    for (int i = 0; i < n_listen; i++) {
+        size_t used = strlen(listen_name_list);
+        snprintf(listen_name_list + used, sizeof(listen_name_list) - used, "%s%s", i ? ":" : "",
+                 listen_names[i] && listen_names[i][0] ? listen_names[i] : "unknown");
+    }
+
     pid_t pid = fork();
     if (pid == 0) {
         if (pipefd[0] >= 0)
             close(pipefd[0]);
         setpgid(0, 0);   /* own process group, so stop/restart can signal the whole service */
         apply_unit_environment(unit);
+        if (n_listen > 0) {
+            /* Keep the exec-status pipe out of the way of fds 3.., then move the sockets there
+             * (dup2 clears FD_CLOEXEC) via a safe range so overlapping numbers cannot clobber each other. */
+            if (pipefd[1] >= 0) {
+                int moved = fcntl(pipefd[1], F_DUPFD_CLOEXEC, 3 + 2 * n_listen);
+                if (moved >= 0)
+                    pipefd[1] = moved;
+            }
+            int tmp[MAX_LISTEN_FDS];
+            for (int i = 0; i < n_listen; i++)
+                tmp[i] = fcntl(listen_fds[i], F_DUPFD, 3 + n_listen);
+            for (int i = 0; i < n_listen; i++) {
+                if (tmp[i] >= 0) {
+                    dup2(tmp[i], 3 + i);
+                    close(tmp[i]);
+                }
+            }
+            char buf[32];
+            snprintf(buf, sizeof(buf), "%d", (int)getpid());
+            setenv("LISTEN_PID", buf, 1);
+            snprintf(buf, sizeof(buf), "%d", n_listen);
+            setenv("LISTEN_FDS", buf, 1);
+            setenv("LISTEN_FDNAMES", listen_name_list, 1);
+        }
         if (kind == TYPE_NOTIFY && notify_path)
             setenv("NOTIFY_SOCKET", notify_path, 1);
         int err = exec_replace_process(command);

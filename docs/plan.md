@@ -62,7 +62,11 @@ become *jobs*:
 - Tests: a fake notify service (`src/helpers/notify_ready.c` exists), forking daemon with PID file,
   oneshot chains, start timeouts.
 
-### 2. Socket FD passing (`LISTEN_FDS`) and `Accept=yes`
+### 2. Socket FD passing (`LISTEN_FDS`) and `Accept=yes` - `Accept=no` DONE (0.24)
+
+Done: descriptor passing for `Accept=no` (several sockets per service, `LISTEN_PID/FDS/FDNAMES`, sockets
+unwatched while the service runs and re-armed afterwards; see `test-listen-fds.sh`). **Still open:** `Accept=yes`
+(template-unit instances `name@N.service`, one client socket as fd 3).
 
 Design notes already exist: `socket_fd_passing.md` and `design_accept_yes.md`. Plan:
 

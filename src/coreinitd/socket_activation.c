@@ -20,11 +20,11 @@
 #include "config.h"
 #include "spawn_env.h"
 #include "exec_hooks.h"
-#include "exec_hooks.h"
 
 static SocketActivation sockets[COREINITD_MAX_SOCKETS_CAPACITY];
 static size_t socket_count = 0;
 static Unit *all_units = NULL;
+static sd_event *event_for_timers = NULL;
 static size_t unit_total = 0;
 
 static const char *unit_basename(const char *name) {
@@ -208,7 +208,7 @@ static int accept_unix_connection(SocketActivation *sa, int fd) {
 
     fprintf(stderr, "[socket_activation] Accepted UNIX connection on %s (client fd=%d)\n",
             sa->unit->name, client_fd);
-    close(client_fd);         // TODO: pass client_fd to service
+    close(client_fd);         // Accept=yes is not implemented yet
     return 0;
 }
 
@@ -224,16 +224,88 @@ static int accept_inet_connection(SocketActivation *sa, int fd) {
     inet_ntop(AF_INET, &client_addr.sin_addr, client_ip, sizeof(client_ip));
     fprintf(stderr, "[socket_activation] Accepted IPv4 connection from %s:%u on %s (client fd=%d)\n",
             client_ip, ntohs(client_addr.sin_port), sa->unit->name, client_fd);
-    close(client_fd);         // TODO: pass client_fd to service
+    close(client_fd);         // Accept=yes is not implemented yet
     return 0;
+}
+
+/* Watch (or stop watching) every socket that activates `service`. While the service runs it
+ * owns the listening sockets; watching them would spin on a readable socket nobody accepts. */
+static void set_service_sockets_enabled(const Unit *service, int enabled) {
+    for (size_t i = 0; i < socket_count; i++) {
+        SocketActivation *sa = &sockets[i];
+        if (sa->service != service || !sa->event_source)
+            continue;
+        if (!enabled && sa->rearm_timer)
+            sa->rearm_timer = sd_event_source_unref(sa->rearm_timer);
+        sd_event_source_set_enabled(sa->event_source, enabled ? SD_EVENT_ON : SD_EVENT_OFF);
+    }
+}
+
+static int on_rearm_timer(sd_event_source *s, uint64_t usec, void *userdata) {
+    (void)usec;
+    SocketActivation *sa = userdata;
+    sd_event_source_unref(s);
+    sa->rearm_timer = NULL;
+    if (sa->service && !service_manager_is_busy(sa->service))
+        set_service_sockets_enabled(sa->service, 1);
+    return 0;
+}
+
+static void on_service_event(Unit *unit, ServiceEvent ev, void *userdata) {
+    (void)userdata;
+    for (size_t i = 0; i < socket_count; i++) {
+        SocketActivation *sa = &sockets[i];
+        if (sa->service != unit)
+            continue;
+
+        if (ev == SERVICE_EVENT_STARTED) {
+            set_service_sockets_enabled(unit, 0);
+        } else if (ev == SERVICE_EVENT_STOPPED) {
+            if (!service_manager_is_busy(unit)) {     /* not about to restart by itself */
+                fprintf(stderr, "[socket_activation] %s stopped; listening on %s again\n",
+                        unit->name, sa->unit->name);
+                if (sa->event_source)
+                    sd_event_source_set_enabled(sa->event_source, SD_EVENT_ON);
+            }
+        } else if (ev == SERVICE_EVENT_START_FAILED && sa->event_source && !sa->rearm_timer && event_for_timers) {
+            /* A failing service must not be restarted in a tight loop by a waiting client. */
+            uint64_t now;
+            if (sd_event_now(event_for_timers, CLOCK_MONOTONIC, &now) >= 0 &&
+                sd_event_add_time(event_for_timers, &sa->rearm_timer, CLOCK_MONOTONIC, now + 1000000, 0,
+                                  on_rearm_timer, sa) < 0)
+                sa->rearm_timer = NULL;
+        }
+    }
+}
+
+/* Listening sockets of `service`, for the LISTEN_FDS protocol (see service_manager.h). */
+static int provide_fds(const Unit *service, int *fds, const char **names, int max) {
+    const SocketActivation *picked[64];
+    int n = 0;
+    for (size_t i = 0; i < socket_count && n < max && n < 64; i++)
+        if (sockets[i].service == service && sockets[i].fd >= 0 && !sockets[i].unit->accept)
+            picked[n++] = &sockets[i];
+
+    /* Directory order is arbitrary: order by unit name so fds 3.. are stable across runs. */
+    for (int i = 1; i < n; i++) {
+        const SocketActivation *key = picked[i];
+        int j = i - 1;
+        while (j >= 0 && strcmp(unit_basename(picked[j]->unit->name), unit_basename(key->unit->name)) > 0) {
+            picked[j + 1] = picked[j];
+            j--;
+        }
+        picked[j + 1] = key;
+    }
+    for (int i = 0; i < n; i++) {
+        fds[i] = picked[i]->fd;
+        names[i] = picked[i]->fd_name;
+    }
+    return n;
 }
 
 static int on_socket_event(sd_event_source *s, int fd, uint32_t revents, void *userdata) {
     (void)s;
     SocketActivation *sa = userdata;
-
-    fprintf(stderr, "[socket_activation] Event on %s fd=%d revents=0x%x\n",
-            sa && sa->unit ? sa->unit->name : "<unknown>", fd, revents);
 
     if (!sa || !sa->unit)
         return 0;
@@ -243,23 +315,38 @@ static int on_socket_event(sd_event_source *s, int fd, uint32_t revents, void *u
                 sa->unit->name, revents);
     }
 
-    if (revents & (EPOLLIN | EPOLLPRI)) {
-        activate_matching_service(sa);
+    if (!(revents & (EPOLLIN | EPOLLPRI)))
+        return 0;
 
+    if (sa->unit->accept) {
+        /* Accept=yes needs per-connection instances of a template unit: not implemented yet,
+         * so the connection is closed after the (rate-limited) accept. */
+        activate_matching_service(sa);
         for (;;) {
             int r = (sa->kind == SOCKET_KIND_UNIX_STREAM)
                 ? accept_unix_connection(sa, fd)
                 : accept_inet_connection(sa, fd);
             if (r == 0)
                 continue;
-            if (errno == EAGAIN || errno == EWOULDBLOCK)
-                break;
-            fprintf(stderr, "[socket_activation] accept4 failed for %s: %s\n",
-                    sa->unit->name, strerror(errno));
+            if (errno != EAGAIN && errno != EWOULDBLOCK)
+                fprintf(stderr, "[socket_activation] accept4 failed for %s: %s\n",
+                        sa->unit->name, strerror(errno));
             break;
         }
+        return 0;
     }
 
+    /* Accept=no: the service inherits the listening socket(s) and accepts itself. Stop
+     * watching them until it is gone again, then start it. */
+    fprintf(stderr, "[socket_activation] Activity on %s\n", sa->unit->name);
+    if (sa->service) {
+        set_service_sockets_enabled(sa->service, 0);
+        if (!service_manager_is_busy(sa->service))
+            activate_matching_service(sa);
+    } else {
+        sd_event_source_set_enabled(sa->event_source, SD_EVENT_OFF);
+        fprintf(stderr, "[socket_activation] No matching service for socket %s\n", sa->unit->name);
+    }
     return 0;
 }
 
@@ -338,6 +425,9 @@ int socket_activation_start(sd_event *event, Unit *units, size_t unit_count) {
     const CoreinitdConfig *config = coreinitd_config_get();
     all_units = units;
     unit_total = unit_count;
+    event_for_timers = event;
+    service_manager_set_fd_provider(provide_fds);
+    service_manager_set_observer(on_service_event, NULL);
 
     fprintf(stderr, "[socket_activation] Scanning %zu loaded unit(s) for socket activation\n",
             unit_count);
@@ -401,6 +491,17 @@ int socket_activation_start(sd_event *event, Unit *units, size_t unit_count) {
         sockets[socket_count].unit = u;
         sockets[socket_count].kind = kind;
         sockets[socket_count].event_source = NULL;
+        sockets[socket_count].rearm_timer = NULL;
+        sockets[socket_count].service = find_matching_service(u, units, unit_count);
+        if (u->file_descriptor_name[0]) {
+            snprintf(sockets[socket_count].fd_name, sizeof(sockets[socket_count].fd_name), "%s", u->file_descriptor_name);
+        } else {
+            const char *base = unit_basename(u->name);
+            snprintf(sockets[socket_count].fd_name, sizeof(sockets[socket_count].fd_name), "%s", base);
+            char *ext = strrchr(sockets[socket_count].fd_name, '.');
+            if (ext)
+                *ext = '\0';
+        }
 
         int r = sd_event_add_io(event, &sockets[socket_count].event_source,
                                 fd, EPOLLIN, on_socket_event, &sockets[socket_count]);
@@ -442,6 +543,8 @@ void socket_activation_stop(void) {
     for (size_t i = 0; i < socket_count; i++) {
         const char *path = sockets[i].unit ? sockets[i].unit->listen_stream : NULL;
         SocketActivationKind kind = sockets[i].kind;
+        if (sockets[i].rearm_timer)
+            sockets[i].rearm_timer = sd_event_source_unref(sockets[i].rearm_timer);
         if (sockets[i].event_source)
             sockets[i].event_source = sd_event_source_unref(sockets[i].event_source);
         if (sockets[i].fd >= 0) {
@@ -461,6 +564,8 @@ void socket_activation_stop(void) {
         sockets[i].unit = NULL;
     }
     socket_count = 0;
+    service_manager_set_fd_provider(NULL);
+    event_for_timers = NULL;
     all_units = NULL;
     unit_total = 0;
 }

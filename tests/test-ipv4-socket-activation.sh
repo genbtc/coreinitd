@@ -97,7 +97,7 @@ wait "$PID" 2>/dev/null || true
 PID=
 
 grep -q "Listening on IPv4 socket $TCP_HOST:$TCP_PORT" "$LOG_FILE"
-grep -q "Accepted IPv4 connection" "$LOG_FILE"
+grep -q "Activity on" "$LOG_FILE"
 grep -q "Activating service" "$LOG_FILE"
 
 echo "IPv4 socket activation smoke test passed"

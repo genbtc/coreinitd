@@ -14,6 +14,9 @@ typedef struct {
     Unit *unit;
     SocketActivationKind kind;
     sd_event_source *event_source;
+    Unit *service;                  /* service this socket activates (NULL: none found) */
+    char fd_name[64];               /* LISTEN_FDNAMES entry */
+    sd_event_source *rearm_timer;   /* delayed re-arm after a failed start */
 } SocketActivation;
 
 int socket_activation_start(sd_event *event, Unit *units, size_t unit_count);

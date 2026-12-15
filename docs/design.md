@@ -27,11 +27,11 @@ follows after `TimeoutStopSec=`. `SIGCHLD` is reaped on the event loop.
 | `main.c` | CLI parsing, config + unit loading, start-up plan, event-loop run, ordered teardown. Also the client side of `start/stop/restart/status/*-environment`. |
 | `config.c` | `etc/coreinitd.conf` (`unit_dir`, `max_units`, `max_services`, `max_sockets`), clamped to compiled capacities. |
 | `unit_loader.c` | Bounded unit-file reader (continuations, 4095-byte lines, NUL/overlong rejection) and the per-section verb parsers filling `Unit`. |
+| `socket_activation.c` | Binds `.socket` units, watches them on the event loop and starts the matching service; implements the `LISTEN_FDS` hand-over through `service_manager_set_fd_provider()` (the spawn path dup2s the sockets to fds 3.. in the child) and re-arms the sockets from service events (`service_manager_set_observer`). |
 | `enable.c` | Offline `enable`/`disable`/`is-enabled`: manages `<target>.wants/` and `<target>.requires/` symlinks from `[Install]`. `main.c` reads those directories back as implicit `Wants=`/`Requires=` and adds built-in targets on demand. |
 | `unit_verbs.c` | Table of known verbs and their status; drives `--verbose` warnings and `--list-verbs`. Keep it in sync with the parser (the `unit-verbs` test checks). |
 | `dependency.c` | Dependency graph: name resolution, Requires/Wants closure, After/Before topological order with levels, cycle handling, dependents for stop/restart. Heap based, no unit-count limit. |
 | `service_manager.c` | Service table, spawn/reap/restart, start limits, stop and kill escalation, dependency-aware `start_unit/stop_unit/restart_unit`, level-ordered shutdown. |
-| `socket_activation.c` | UNIX and IPv4 stream listeners; starts the bound service on a connection. |
 | `timerd.c` | `OnBootSec=` / `OnUnitActiveSec=` timers on the main loop. |
 | `control.c` | Control socket server (`SO_PEERCRED`, mode 0600) and client for the CLI verbs. |
 | `spawn_env.c` | `Environment=` and `%` specifier expansion. |
