@@ -620,6 +620,11 @@ int main(int argc, char **argv) {
         if (loaded_units[i].type != UNIT_SERVICE)
             continue;
 
+        if (strstr(loaded_units[i].name, "@.service")) {
+            fprintf(stderr, "[coreinitd] %s is a template; instances are created per connection\n", loaded_units[i].name);
+            continue;
+        }
+
         if (strlen(loaded_units[i].socket_unit) > 0) {
             fprintf(stderr, "[coreinitd] Deferring socket-activated service %s (Socket=%s)\n",
                     loaded_units[i].name, loaded_units[i].socket_unit);

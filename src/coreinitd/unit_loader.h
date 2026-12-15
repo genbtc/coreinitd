@@ -80,6 +80,7 @@ typedef struct {
     char listen_stream[128];	// Unix path, TCP port, etc. (specifiers expanded at bind time)
     int accept;		// For Accept=yes|no
     int accept_set;
+    int max_connections;        // MaxConnections= (Accept=yes); 0 = default (64)
     char directory_mode[16];
     char file_descriptor_name[64];
     char service[128];

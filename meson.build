@@ -1,5 +1,5 @@
 project('coreinitd', 'c',
-  version : '0.24',
+  version : '0.25',
   default_options : ['warning_level=2', 'c_std=gnu11'])
 
 # Single source of truth for the version printed by `coreinitd --version`.
@@ -198,6 +198,13 @@ test('job-engine',
 
 test('forking',
   find_program('tests/test-forking.sh'),
+  env: {'COREINITD_BIN': coreinitd.full_path()},
+  workdir: meson.project_source_root(),
+  timeout: 90,
+  depends: coreinitd)
+
+test('accept-yes',
+  find_program('tests/test-accept-yes.sh'),
   env: {'COREINITD_BIN': coreinitd.full_path()},
   workdir: meson.project_source_root(),
   timeout: 90,

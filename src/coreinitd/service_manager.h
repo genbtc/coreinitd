@@ -91,6 +91,8 @@ int service_manager_reload(Unit *unit, ServiceReloadDone done, void *userdata);
 void service_manager_set_notify_path(const char *path);
 void service_manager_notify(pid_t sender, uid_t sender_uid, const char *message);
 
+int service_manager_release(Unit *unit);
+
 void service_manager_reap(pid_t pid);
 void service_manager_reap_status(pid_t pid, int status);
 void service_manager_status(void);

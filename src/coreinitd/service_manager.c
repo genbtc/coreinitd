@@ -1083,6 +1083,12 @@ int service_manager_start(Unit *unit) {
         return -1;
     }
 
+    if (strstr(unit->name, "@.service")) {
+        fprintf(stderr, "[service_manager] %s is a template unit and cannot be started directly\n",
+                unit_name_or_unknown(unit));
+        return -1;
+    }
+
     ServiceEntry *entry = find_entry(unit);
     if (entry) {
         if (entry->state == SERVICE_ACTIVE) {
@@ -1112,7 +1118,12 @@ int service_manager_start(Unit *unit) {
         return -1;
     }
 
-    ServiceEntry *new_entry = &service_table[service_count++];
+    ServiceEntry *new_entry = NULL;
+    for (size_t i = 0; i < service_count && !new_entry; i++)       /* reuse a released slot */
+        if (!service_table[i].unit)
+            new_entry = &service_table[i];
+    if (!new_entry)
+        new_entry = &service_table[service_count++];
     *new_entry = (ServiceEntry){ .unit = unit, .pid = -1, .pgid = -1, .kill_pgid = -1,
                                  .state = SERVICE_INACTIVE, .phase = PHASE_NONE };
     return begin_start(new_entry);
@@ -1122,6 +1133,8 @@ int service_manager_start(Unit *unit) {
 
 void service_manager_status(void) {
     for (size_t i = 0; i < service_count; i++) {
+        if (!service_table[i].unit)
+            continue;
         printf("%s\tPID %d\t%s\trestarts %d\n",
                unit_name_or_unknown(service_table[i].unit),
                service_table[i].pid,
@@ -1238,6 +1251,26 @@ int service_manager_reload(Unit *unit, ServiceReloadDone done, void *userdata) {
     }
     if (s)
         entry->reload_seq = s;
+    return 0;
+}
+
+/* Forget an idle service (used for per-connection instances): frees its table slot.
+ * Returns 0, or -1 if it is still running/starting/stopping. */
+int service_manager_release(Unit *unit) {
+    ServiceEntry *entry = find_entry(unit);
+    if (!entry)
+        return 0;
+    if (entry->state == SERVICE_ACTIVE || entry->phase != PHASE_NONE || entry->restart_timer || entry->pid > 0)
+        return -1;
+
+    if (entry->kill_pgid > 0 && strcasecmp(unit->kill_mode, "process") != 0 && kill(-entry->kill_pgid, 0) == 0)
+        kill(-entry->kill_pgid, SIGKILL);            /* leftovers of the instance's process group */
+    cancel_seq(entry);
+    cancel_source(&entry->start_timer);
+    cancel_source(&entry->kill_timer);
+    cancel_source(&entry->restart_timer);
+    cancel_source(&entry->pid_timer);
+    *entry = (ServiceEntry){ .unit = NULL, .pid = -1, .pgid = -1, .kill_pgid = -1 };
     return 0;
 }
 

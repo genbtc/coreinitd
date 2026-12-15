@@ -82,9 +82,20 @@ int expand_specifiers(const char *in, char *out, size_t out_len, const char *uni
             rep = name;
             break;
         case 'p': {
+            /* prefix: "foo" for foo.service and foo@bar.service */
+            const char *at = strchr(name, '@');
             const char *dot = strrchr(name, '.');
             rep = name;
-            rep_len = dot ? (size_t)(dot - name) : strlen(name);
+            rep_len = at ? (size_t)(at - name) : dot ? (size_t)(dot - name) : strlen(name);
+            break;
+        }
+        case 'i':
+        case 'I': {
+            /* instance: "bar" for foo@bar.service, empty otherwise */
+            const char *at = strchr(name, '@');
+            const char *dot = strrchr(name, '.');
+            rep = at ? at + 1 : "";
+            rep_len = at ? (dot && dot > at ? (size_t)(dot - at - 1) : strlen(at + 1)) : 0;
             break;
         }
         case 'U':
