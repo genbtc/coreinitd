@@ -98,6 +98,10 @@ typedef struct {
     // Runtime state of a .target unit (targets have no process): 1 once a start job reached it.
     int target_active;
 
+    // Template instances (name@inst.service): 0 = loaded from a file, 1 = created on demand,
+    // 2 = created for an Accept=yes connection (owned by socket_activation)
+    int instance;
+
 	// Service->Socket Activation (if `.socket` is a reference to another unit)
     char socket_unit[128];     // Name of .socket unit linked from a .service
 } Unit;

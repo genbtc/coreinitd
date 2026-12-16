@@ -196,7 +196,8 @@ static int parse_listen_stream_inet(const char *listen_stream, struct sockaddr_i
 
 typedef struct AcceptInstance {
     struct AcceptInstance *next;
-    Unit *unit;                 /* heap copy of the template with the instance name */
+    unsigned long id;
+    Unit *unit;                 /* registry slot of name@id.service (see service_manager_instantiate) */
     int fd;                     /* the client connection until the service has inherited it */
     const SocketActivation *sa;
     int dead;                   /* stopped or failed: waiting for the sweep to free it */
@@ -209,6 +210,13 @@ static sd_event_source *sweep_source = NULL;
 static AcceptInstance *find_instance(const Unit *unit) {
     for (AcceptInstance *i = instances; i; i = i->next)
         if (i->unit == unit)
+            return i;
+    return NULL;
+}
+
+static AcceptInstance *find_instance_by_id(unsigned long id) {
+    for (AcceptInstance *i = instances; i; i = i->next)
+        if (i->id == id)
             return i;
     return NULL;
 }
@@ -227,7 +235,6 @@ static void free_instance(AcceptInstance *inst) {
             break;
         }
     close_instance_fd(inst);
-    free(inst->unit);
     free(inst);
 }
 
@@ -242,10 +249,15 @@ static int on_sweep(sd_event_source *s, void *userdata) {
         next = inst->next;
         if (!inst->dead)
             continue;
-        if (service_manager_release(inst->unit) == 0)
+        inst->unit->instance = 1;                  /* no longer pinned: the registry may reclaim it */
+        if (service_manager_free_instance(inst->unit) == 0) {
             free_instance(inst);
-        else
-            inst->dead = 0;                 /* restarting or still running: wait for the next event */
+        } else if (service_manager_is_busy(inst->unit)) {
+            inst->unit->instance = 2;
+            inst->dead = 0;                        /* restarting or still running: wait for the next event */
+        } else {
+            free_instance(inst);                   /* the registry slot is reclaimed by its own GC */
+        }
     }
     return 0;
 }
@@ -263,30 +275,54 @@ static int instance_count_for(const SocketActivation *sa) {
     return n;
 }
 
-/* Build "<dir>/foo@N.service" from the template "<dir>/foo@.service". */
-static Unit *make_instance_unit(const Unit *tmpl, unsigned long n) {
-    const char *at = strstr(unit_basename(tmpl->name), "@.");
-    if (!at)
-        return NULL;
-    Unit *u = malloc(sizeof(*u));
-    if (!u)
-        return NULL;
-    *u = *tmpl;
-    size_t prefix = (size_t)(at - tmpl->name) + 1;          /* up to and including '@' */
-    int w = snprintf(u->name, sizeof(u->name), "%.*s%lu%s", (int)prefix, tmpl->name, n, at + 1);
-    if (w < 0 || (size_t)w >= sizeof(u->name)) {
-        free(u);
-        return NULL;
+static void instance_mark_dead(AcceptInstance *inst) {
+    close_instance_fd(inst);
+    inst->dead = 1;
+    schedule_sweep();
+}
+
+/* The job for an instance finished; if it failed before the service ever started (a Requires=
+ * dependency failed, say) no service event will follow. */
+static void on_instance_job_done(int ok, void *userdata) {
+    AcceptInstance *inst = find_instance_by_id((unsigned long)(uintptr_t)userdata);
+    if (!inst || ok || inst->dead)
+        return;
+    if (!service_manager_is_busy(inst->unit))
+        instance_mark_dead(inst);
+}
+
+/* REMOTE_ADDR= / REMOTE_PORT= for TCP peers, as systemd does for Accept=yes services. */
+static void add_peer_environment(Unit *u, int client) {
+    struct sockaddr_storage ss;
+    socklen_t len = sizeof(ss);
+    char host[INET6_ADDRSTRLEN] = "";
+    unsigned port = 0;
+
+    if (getpeername(client, (struct sockaddr *)&ss, &len) < 0)
+        return;
+    if (ss.ss_family == AF_INET) {
+        const struct sockaddr_in *in = (const struct sockaddr_in *)&ss;
+        inet_ntop(AF_INET, &in->sin_addr, host, sizeof(host));
+        port = ntohs(in->sin_port);
+    } else if (ss.ss_family == AF_INET6) {
+        const struct sockaddr_in6 *in6 = (const struct sockaddr_in6 *)&ss;
+        inet_ntop(AF_INET6, &in6->sin6_addr, host, sizeof(host));
+        port = ntohs(in6->sin6_port);
+    } else {
+        return;
     }
-    u->socket_unit[0] = '\0';
-    return u;
+    if (u->environment.count + 2 > UNIT_LIST_MAX)
+        return;
+    snprintf(u->environment.values[u->environment.count++], UNIT_VALUE_LEN, "REMOTE_ADDR=%s", host);
+    snprintf(u->environment.values[u->environment.count++], UNIT_VALUE_LEN, "REMOTE_PORT=%u", port);
 }
 
 static void accept_connections(SocketActivation *sa, int fd) {
     int limit = sa->unit->max_connections > 0 ? sa->unit->max_connections : 64;
 
     for (;;) {
-        int client = accept4(fd, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
+        /* the client socket stays blocking: inetd-style services read it directly */
+        int client = accept4(fd, NULL, NULL, SOCK_CLOEXEC);
         if (client < 0) {
             if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
                 fprintf(stderr, "[socket_activation] accept4 failed for %s: %s\n", sa->unit->name, strerror(errno));
@@ -307,8 +343,13 @@ static void accept_connections(SocketActivation *sa, int fd) {
             continue;
         }
 
+        /* name@N.service, from the template name@.service */
+        const char *tb = unit_basename(sa->service->name);
+        const char *at = strstr(tb, "@.");
+        char iname[128];
+        int w = at ? snprintf(iname, sizeof(iname), "%.*s%lu%s", (int)(at - tb) + 1, tb, instance_counter, at + 1) : -1;
         AcceptInstance *inst = calloc(1, sizeof(*inst));
-        Unit *u = inst ? make_instance_unit(sa->service, instance_counter++) : NULL;
+        Unit *u = (inst && w > 0 && (size_t)w < sizeof(iname)) ? service_manager_instantiate(iname) : NULL;
         if (!inst || !u) {
             fprintf(stderr, "[socket_activation] Cannot create an instance of %s; closing the connection\n",
                     sa->service->name);
@@ -316,6 +357,14 @@ static void accept_connections(SocketActivation *sa, int fd) {
             close(client);
             continue;
         }
+        inst->id = instance_counter++;
+        u->instance = 2;
+        if (u->restart[0] && strcasecmp(u->restart, "no") != 0) {
+            fprintf(stderr, "[socket_activation] %s: Restart=%s is ignored for Accept=yes instances\n",
+                    unit_basename(u->name), u->restart);
+            snprintf(u->restart, sizeof(u->restart), "no");
+        }
+        add_peer_environment(u, client);
         inst->unit = u;
         inst->fd = client;
         inst->sa = sa;
@@ -324,11 +373,9 @@ static void accept_connections(SocketActivation *sa, int fd) {
 
         fprintf(stderr, "[socket_activation] Accepted connection on %s; starting %s\n", sa->unit->name,
                 unit_basename(u->name));
-        if (service_manager_start(u) < 0) {
-            close_instance_fd(inst);
-            inst->dead = 1;
-            schedule_sweep();
-        }
+        /* Through the job engine: the template's Requires=/Wants= are pulled in and After=/Before= honoured. */
+        if (job_start(&u, 1, on_instance_job_done, (void *)(uintptr_t)inst->id) < 0)
+            instance_mark_dead(inst);
     }
 }
 
@@ -372,10 +419,8 @@ static void on_service_event(Unit *unit, ServiceEvent ev, void *userdata) {
     AcceptInstance *inst = find_instance(unit);
     if (inst) {
         close_instance_fd(inst);                   /* the service has its own copy by now */
-        if (ev != SERVICE_EVENT_STARTED) {
-            inst->dead = 1;
-            schedule_sweep();
-        }
+        if (ev != SERVICE_EVENT_STARTED)
+            instance_mark_dead(inst);
         return;
     }
     for (size_t i = 0; i < socket_count; i++) {
@@ -685,10 +730,9 @@ void socket_activation_stop(void) {
     while (instances) {
         AcceptInstance *inst = instances;
         close_instance_fd(inst);
-        if (service_manager_release(inst->unit) == 0)
-            free_instance(inst);
-        else
-            instances = inst->next;       /* still running at exit: leave it to the final cleanup */
+        inst->unit->instance = 1;                  /* the registry may reclaim the slot */
+        service_manager_free_instance(inst->unit);  /* fails while still running: the final cleanup kills it */
+        free_instance(inst);
     }
     if (sweep_source)
         sweep_source = sd_event_source_unref(sweep_source);

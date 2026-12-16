@@ -164,7 +164,7 @@ static int has_unit_suffix(const char *name) {
 /* Match by file name or full path; a bare name ("dunst") means "dunst.service". */
 static Unit *find_unit(const char *name) {
     for (size_t i = 0; i < g_unit_count; i++) {
-        if (strcmp(g_units[i].name, name) == 0 || strcmp(base_name(g_units[i].name), name) == 0)
+        if (g_units[i].name[0] && (strcmp(g_units[i].name, name) == 0 || strcmp(base_name(g_units[i].name), name) == 0))
             return &g_units[i];
     }
 
@@ -172,10 +172,14 @@ static Unit *find_unit(const char *name) {
         char full[256];
         snprintf(full, sizeof(full), "%s.service", name);
         for (size_t i = 0; i < g_unit_count; i++) {
-            if (strcmp(base_name(g_units[i].name), full) == 0)
+            if (g_units[i].name[0] && strcmp(base_name(g_units[i].name), full) == 0)
                 return &g_units[i];
         }
     }
+
+    /* foo@bar.service: create the instance from the template foo@.service */
+    if (strchr(name, '@'))
+        return service_manager_instantiate(name);
 
     return NULL;
 }
@@ -418,6 +422,8 @@ static int cmd_status(Reply *r, int argc, char **argv) {
     if (argc < 2) {
         say(r, "TYPE\tNAME\tSTATE\n");
         for (size_t i = 0; i < g_unit_count; i++) {
+            if (!g_units[i].name[0])
+                continue;
             unit_state_text(&g_units[i], state, sizeof(state), &active);
             say(r, "%s\t%s\t%s\n", type_name(&g_units[i]), base_name(g_units[i].name), state);
         }
@@ -756,6 +762,10 @@ static int ensure_parent_dir(const char *path) {
 int control_start(sd_event *ev, Unit *units, size_t unit_count, const char *override) {
     g_units = units;
     g_unit_count = unit_count;
+    size_t registry_count = 0;
+    Unit *registry = service_manager_units(&registry_count);
+    if (registry == units && registry_count > unit_count)       /* include template instances */
+        g_unit_count = registry_count;
 
     if (!ev || control_socket_path(override, socket_path, sizeof(socket_path)) < 0)
         return -1;

@@ -19,6 +19,7 @@
 #include "exec_hooks.h"
 #include "exec_seq.h"
 #include "dependency.h"
+#include "job.h"
 
 int parse_sec_to_int(const char *str, int *out);
 
@@ -260,11 +261,15 @@ void service_manager_set_fd_provider(ServiceFdProvider fn) {
     fd_provider = fn;
 }
 
+static void schedule_gc(void);
+
 static void emit(ServiceEntry *entry, ServiceEvent ev) {
     if (!entry || !entry->unit)
         return;
     for (size_t i = 0; i < observer_count; i++)
         observers[i].fn(entry->unit, ev, observers[i].ud);
+    if (entry->unit->instance == 1 && ev != SERVICE_EVENT_STARTED)
+        schedule_gc();               /* idle on-demand instances are forgotten, like systemd's GC */
 }
 
 /* ---- types -------------------------------------------------------------- */
@@ -1356,11 +1361,135 @@ void service_manager_notify(pid_t sender, uid_t sender_uid, const char *message)
 /* ---- registry / emergency shutdown ---------------------------------------------------- */
 
 static Unit *known_units = NULL;
-static size_t known_count = 0;
+static size_t known_count = 0;       /* capacity of the array */
+static size_t loaded_count = 0;      /* units read from files; instances live after them */
+
+void service_manager_set_registry(Unit *units, size_t loaded, size_t capacity) {
+    known_units = units;
+    loaded_count = loaded;
+    known_count = capacity < loaded ? loaded : capacity;
+    dependency_set_instantiator(units ? service_manager_instantiate : NULL);
+}
 
 void service_manager_set_units(Unit *units, size_t count) {
-    known_units = units;
-    known_count = count;
+    service_manager_set_registry(units, count, count);
+}
+
+/* ---- template instances ----------------------------------------------------------- */
+
+static sd_event_source *gc_source = NULL;
+
+int service_manager_is_failed(const Unit *unit) {
+    ServiceEntry *e = find_entry((Unit *)unit);
+    return e && e->state == SERVICE_FAILED;
+}
+
+int service_manager_free_instance(Unit *unit) {
+    if (!unit || unit->instance == 0 || unit < known_units + loaded_count || unit >= known_units + known_count)
+        return -1;
+    if (job_unit_in_use(unit) || service_manager_release(unit) < 0)
+        return -1;
+    memset(unit, 0, sizeof(*unit));
+    unit->type = UNIT_UNKNOWN;
+    return 0;
+}
+
+void service_manager_gc_instances(int failed_too) {
+    for (size_t i = loaded_count; i < known_count; i++) {
+        Unit *u = &known_units[i];
+        if (u->name[0] && u->instance == 1 && (failed_too || !service_manager_is_failed(u)))
+            service_manager_free_instance(u);
+    }
+}
+
+static int on_gc(sd_event_source *s, void *ud) {
+    (void)ud;
+    sd_event_source_unref(s);
+    gc_source = NULL;
+    service_manager_gc_instances(0);
+    return 0;
+}
+
+static void schedule_gc(void) {
+    if (!gc_source && event)
+        sd_event_add_defer(event, &gc_source, on_gc, NULL);
+}
+
+static const char *path_base(const char *p) {
+    const char *s = strrchr(p, '/');
+    return s ? s + 1 : p;
+}
+
+Unit *service_manager_instantiate(const char *name) {
+    if (!known_units || !name || !*name)
+        return NULL;
+
+    char base[128];
+    const char *b = path_base(name);
+    size_t bl = strlen(b);
+    if (bl == 0 || bl + sizeof(".service") > sizeof(base))
+        return NULL;
+    memcpy(base, b, bl + 1);
+    if (!strchr(b, '.'))
+        memcpy(base + bl, ".service", sizeof(".service"));
+    size_t blen = strlen(base);
+    if (blen < 9 || strcmp(base + blen - 8, ".service") != 0)
+        return NULL;
+
+    char *at = strchr(base, '@');
+    if (!at || at == base || at[1] == '.' || at[1] == '\0' || strchr(at + 1, '@'))
+        return NULL;                                     /* not foo@bar.service */
+    for (const char *c = at + 1; c < base + blen - 8; c++)
+        if (!((*c >= '0' && *c <= '9') || (*c >= 'a' && *c <= 'z') || (*c >= 'A' && *c <= 'Z') ||
+              *c == ':' || *c == '_' || *c == '.' || *c == '-' || *c == '\\'))
+            return NULL;
+
+    char tmpl_name[160];
+    snprintf(tmpl_name, sizeof(tmpl_name), "%.*s@.service", (int)(at - base), base);
+
+    Unit *tmpl = NULL;
+    for (size_t i = 0; i < known_count; i++) {
+        Unit *u = &known_units[i];
+        if (!u->name[0])
+            continue;
+        if (strcmp(path_base(u->name), base) == 0)
+            return u;                                    /* already exists */
+        if (i < loaded_count && !tmpl && u->type == UNIT_SERVICE && strcmp(path_base(u->name), tmpl_name) == 0)
+            tmpl = u;
+    }
+    if (!tmpl)
+        return NULL;
+
+    Unit *slot = NULL;
+    for (int pass = 0; pass < 2 && !slot; pass++) {
+        if (pass == 1)
+            service_manager_gc_instances(1);
+        for (size_t i = loaded_count; i < known_count; i++)
+            if (!known_units[i].name[0]) {
+                slot = &known_units[i];
+                break;
+            }
+    }
+    if (!slot) {
+        fprintf(stderr, "[service_manager] No room for instance %s (limit %zu)\n", base, known_count - loaded_count);
+        return NULL;
+    }
+
+    *slot = *tmpl;
+    const char *tb = path_base(tmpl->name);
+    size_t dirlen = (size_t)(tb - tmpl->name);
+    if (dirlen + blen >= sizeof(slot->name)) {
+        memset(slot, 0, sizeof(*slot));
+        slot->type = UNIT_UNKNOWN;
+        return NULL;
+    }
+    memcpy(slot->name, tmpl->name, dirlen);               /* length checked above */
+    memcpy(slot->name + dirlen, base, blen + 1);
+    slot->socket_unit[0] = '\0';
+    slot->instance = 1;
+    fprintf(stderr, "[service_manager] Instantiated %s from %s\n", base, tmpl_name);
+    schedule_gc();
+    return slot;
 }
 
 Unit *service_manager_units(size_t *count) {
