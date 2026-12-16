@@ -91,6 +91,8 @@ int service_manager_reload(Unit *unit, ServiceReloadDone done, void *userdata);
 void service_manager_set_notify_path(const char *path);
 void service_manager_notify(pid_t sender, uid_t sender_uid, const char *message);
 
+int service_manager_release(Unit *unit);
+
 void service_manager_reap(pid_t pid);
 void service_manager_reap_status(pid_t pid, int status);
 void service_manager_status(void);
@@ -104,8 +106,22 @@ int service_manager_is_busy(const Unit *unit);
 int service_manager_is_active(const Unit *unit);
 
 /* Register the loaded unit table (names in Requires=/After=/... resolve against it). */
+/* The unit registry: `loaded` units were read from files; the array has room for `capacity`
+ * units in total, and slots [loaded, capacity) hold template instances created on demand.
+ * Unused slots have an empty name. service_manager_units() returns the whole array. */
+void service_manager_set_registry(Unit *units, size_t loaded, size_t capacity);
 void service_manager_set_units(Unit *units, size_t count);
 Unit *service_manager_units(size_t *count);
+
+/* Template instances (foo@bar.service from foo@.service). `name` may carry a directory and may
+ * omit ".service". Returns the existing or newly created unit; NULL if the name is not an
+ * instance name, there is no such template or the registry is full. */
+Unit *service_manager_instantiate(const char *name);
+/* Free an instance slot (-1 if it is still running or in use by a job). */
+int service_manager_free_instance(Unit *unit);
+/* Reclaim idle on-demand instances now (failed ones too if `failed_too`). */
+void service_manager_gc_instances(int failed_too);
+int service_manager_is_failed(const Unit *unit);
 
 /* Emergency teardown without the event loop: cancel everything, SIGTERM, brief wait, SIGKILL. */
 void service_manager_stop_all(void);

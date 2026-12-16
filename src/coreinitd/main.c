@@ -22,7 +22,8 @@
 #endif
 
 static CoreinitdConfig config;
-static Unit loaded_units[COREINITD_MAX_UNITS_CAPACITY];
+/* Units read from files first, then room for template instances created on demand. */
+static Unit loaded_units[COREINITD_MAX_UNITS_CAPACITY + COREINITD_MAX_INSTANCES];
 static size_t unit_count = 0;
 
 typedef struct {
@@ -593,7 +594,7 @@ int main(int argc, char **argv) {
     // Socket- and timer-bound services are launched on demand by their activator.
     // Services are started in dependency order (After=/Before=), and anything they
     // Require=/Want= is pulled in even if it would otherwise be socket-activated.
-    service_manager_set_units(loaded_units, unit_count);
+    service_manager_set_registry(loaded_units, unit_count, unit_count + COREINITD_MAX_INSTANCES);
     Unit *start_roots[COREINITD_MAX_UNITS_CAPACITY];
     size_t root_count = 0;
 
@@ -619,6 +620,11 @@ int main(int argc, char **argv) {
     for (size_t i = 0; !boot_target && i < unit_count; i++) {
         if (loaded_units[i].type != UNIT_SERVICE)
             continue;
+
+        if (strstr(loaded_units[i].name, "@.service")) {
+            fprintf(stderr, "[coreinitd] %s is a template; instances are created per connection\n", loaded_units[i].name);
+            continue;
+        }
 
         if (strlen(loaded_units[i].socket_unit) > 0) {
             fprintf(stderr, "[coreinitd] Deferring socket-activated service %s (Socket=%s)\n",

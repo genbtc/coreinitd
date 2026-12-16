@@ -25,6 +25,11 @@ typedef struct {
 /* Find a unit by (possibly suffix-less) name; NULL if unknown. */
 Unit *dependency_find(Unit *units, size_t count, const char *name);
 
+/* Called by dependency_find for a name containing '@' that no unit has: may create the
+ * instance from its template and return it (or NULL). */
+typedef Unit *(*DependencyInstantiator)(const char *name);
+void dependency_set_instantiator(DependencyInstantiator fn);
+
 /* 1 when `name` ends in ".target". */
 int dependency_is_target(const char *name);
 

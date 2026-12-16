@@ -6,6 +6,7 @@
 #define COREINITD_DEFAULT_CONFIG_PATH "./etc/coreinitd.conf"
 #define COREINITD_DEFAULT_UNIT_DIR "./etc/units"
 #define COREINITD_MAX_UNITS_CAPACITY 64
+#define COREINITD_MAX_INSTANCES 128     /* template instances (name@x.service) alive at once */
 #define COREINITD_MAX_SERVICES_CAPACITY 64
 #define COREINITD_MAX_SOCKETS_CAPACITY 64
 

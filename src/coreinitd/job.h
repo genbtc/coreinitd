@@ -32,6 +32,9 @@ int job_restart(Unit *unit, JobDone done, void *userdata);
 /* Stop every service in dependency order (used at shutdown). Always calls `done` eventually. */
 int job_stop_all(JobDone done, void *userdata);
 
+/* Is `unit` part of a job in flight? */
+int job_unit_in_use(const Unit *unit);
+
 /* Number of jobs in flight. */
 int job_count(void);
 

@@ -43,12 +43,21 @@ static int name_matches(const Unit *u, const char *name) {
     return 0;
 }
 
+static DependencyInstantiator instantiator = NULL;
+
+void dependency_set_instantiator(DependencyInstantiator fn) {
+    instantiator = fn;
+}
+
 Unit *dependency_find(Unit *units, size_t count, const char *name) {
     if (!units || !name || !*name)
         return NULL;
     for (size_t i = 0; i < count; i++)
-        if (name_matches(&units[i], name))
+        if (units[i].name[0] && name_matches(&units[i], name))
             return &units[i];
+    /* foo@bar.service: create the instance from the template foo@.service on demand */
+    if (instantiator && strchr(name, '@'))
+        return instantiator(name);
     return NULL;
 }
 

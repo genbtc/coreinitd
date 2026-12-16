@@ -62,11 +62,16 @@ become *jobs*:
 - Tests: a fake notify service (`src/helpers/notify_ready.c` exists), forking daemon with PID file,
   oneshot chains, start timeouts.
 
-### 2. Socket FD passing (`LISTEN_FDS`) and `Accept=yes` - `Accept=no` DONE (0.24)
+### 2. Socket FD passing (`LISTEN_FDS`) and `Accept=yes` - DONE (0.24 `Accept=no`, 0.25 `Accept=yes`)
 
 Done: descriptor passing for `Accept=no` (several sockets per service, `LISTEN_PID/FDS/FDNAMES`, sockets
-unwatched while the service runs and re-armed afterwards; see `test-listen-fds.sh`). **Still open:** `Accept=yes`
-(template-unit instances `name@N.service`, one client socket as fd 3).
+unwatched while the service runs and re-armed afterwards; see `test-listen-fds.sh`). `Accept=yes` is
+complete as of 0.25 (`test-accept-yes.sh`): instances `name@N.service` are created in the unit registry
+(`service_manager_instantiate`), run through the job engine (template `Requires=`/`After=`), show up in
+`status`, stop in order at shutdown, get `REMOTE_ADDR`/`REMOTE_PORT` for TCP peers and ignore `Restart=`.
+General template units (`coreinitd start foo@bar`, `Requires=foo@bar.service`) work through the same
+registry. Not done: systemd's longer instance names (`name@N-local-remote`), per-instance `%i` escaping
+(`systemd-escape` rules).
 
 Design notes already exist: `socket_fd_passing.md` and `design_accept_yes.md`. Plan:
 

@@ -257,6 +257,14 @@ static void txn_run(Txn *t) {
     pump(t);
 }
 
+int job_unit_in_use(const Unit *unit) {
+    for (Txn *t = txns; t; t = t->next)
+        for (size_t i = 0; i < t->n; i++)
+            if (t->items[i].unit == unit)
+                return 1;
+    return 0;
+}
+
 int job_count(void) {
     int n = 0;
     for (Txn *t = txns; t; t = t->next)

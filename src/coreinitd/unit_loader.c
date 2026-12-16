@@ -179,6 +179,11 @@ static void parse_socket_verb(Unit *out, const char *key, const char *val) {
         append_value(&out->exec_start_post, val);
     else if (strcasecmp(key, "ExecStopPost") == 0)
         append_value(&out->exec_stop_post, val);
+    else if (strcasecmp(key, "MaxConnections") == 0) {
+        char *end;
+        long v = strtol(val, &end, 10);
+        out->max_connections = (*val && *end == '\0' && v > 0 && v < 100000) ? (int)v : 0;
+    }
     else if (strcasecmp(key, "FileDescriptorName") == 0)
         copy_value(out->file_descriptor_name, sizeof(out->file_descriptor_name), val);
     else if (strcasecmp(key, "ListenStream") == 0)

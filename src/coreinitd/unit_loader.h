@@ -80,6 +80,7 @@ typedef struct {
     char listen_stream[128];	// Unix path, TCP port, etc. (specifiers expanded at bind time)
     int accept;		// For Accept=yes|no
     int accept_set;
+    int max_connections;        // MaxConnections= (Accept=yes); 0 = default (64)
     char directory_mode[16];
     char file_descriptor_name[64];
     char service[128];
@@ -96,6 +97,10 @@ typedef struct {
 
     // Runtime state of a .target unit (targets have no process): 1 once a start job reached it.
     int target_active;
+
+    // Template instances (name@inst.service): 0 = loaded from a file, 1 = created on demand,
+    // 2 = created for an Accept=yes connection (owned by socket_activation)
+    int instance;
 
 	// Service->Socket Activation (if `.socket` is a reference to another unit)
     char socket_unit[128];     // Name of .socket unit linked from a .service

@@ -31,7 +31,7 @@ follows after `TimeoutStopSec=`. `SIGCHLD` is reaped on the event loop.
 | `enable.c` | Offline `enable`/`disable`/`is-enabled`: manages `<target>.wants/` and `<target>.requires/` symlinks from `[Install]`. `main.c` reads those directories back as implicit `Wants=`/`Requires=` and adds built-in targets on demand. |
 | `unit_verbs.c` | Table of known verbs and their status; drives `--verbose` warnings and `--list-verbs`. Keep it in sync with the parser (the `unit-verbs` test checks). |
 | `dependency.c` | Dependency graph: name resolution, Requires/Wants closure, After/Before topological order with levels, cycle handling, dependents for stop/restart. Heap based, no unit-count limit. |
-| `service_manager.c` | Service table, spawn/reap/restart, start limits, stop and kill escalation, dependency-aware `start_unit/stop_unit/restart_unit`, level-ordered shutdown. |
+| `service_manager.c` | Service table, spawn/reap/restart, start limits, stop and kill escalation, dependency-aware `start_unit/stop_unit/restart_unit`, level-ordered shutdown. Also owns the unit registry: file-loaded units first, then a fixed pool of slots for template instances (`service_manager_instantiate`, idle ones garbage-collected). |
 | `timerd.c` | `OnBootSec=` / `OnUnitActiveSec=` timers on the main loop. |
 | `control.c` | Control socket server (`SO_PEERCRED`, mode 0600) and client for the CLI verbs. |
 | `spawn_env.c` | `Environment=` and `%` specifier expansion. |
