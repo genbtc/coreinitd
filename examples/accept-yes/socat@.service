@@ -1,0 +1,11 @@
+# Template service for socat.socket: copies what each client sends into its own file.
+# Variants (replace the ExecStart= line):
+#   echo server:        ExecStart=/usr/bin/socat FD:3 EXEC:/bin/cat
+#   proxy to a backend: ExecStart=/usr/bin/socat FD:3 TCP:127.0.0.1:8080
+#   per-client handler: ExecStart=/usr/bin/socat FD:3 EXEC:/usr/local/bin/handler.sh
+[Unit]
+Description=socat receiver for connection %i
+
+[Service]
+ExecStartPre=/bin/mkdir -p /tmp/coreinitd-socat
+ExecStart=/usr/bin/socat -u FD:3 OPEN:/tmp/coreinitd-socat/%i.log,creat,append

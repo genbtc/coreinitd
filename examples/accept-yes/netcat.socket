@@ -1,0 +1,15 @@
+# Accept=yes example: one service instance per connecting client.
+#
+# coreinitd owns the listening socket and, for every connection, starts
+# netcat@N.service (from the template netcat@.service) with the accepted client
+# socket as file descriptor 3 (LISTEN_FDS=1, LISTEN_FDNAMES=connection).
+# A socket named "netcat.socket" automatically uses the template "netcat@.service".
+[Unit]
+Description=Netcat-style receiver socket (one service per client)
+
+[Socket]
+# Local only. A bare port number ("5599") would listen on every interface.
+ListenStream=127.0.0.1:5599
+Accept=yes
+# At most this many instances at once; further connections are closed.
+MaxConnections=16
