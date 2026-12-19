@@ -526,12 +526,27 @@ static int spawn_main(ServiceEntry *entry, ServiceKind kind) {
                  listen_names[i] && listen_names[i][0] ? listen_names[i] : "unknown");
     }
 
+    if (unit_stdio_wants_socket(unit) && spawn_connection_fd(unit) < 0) {
+        fprintf(stderr, "[service_manager] %s: StandardInput/Output=socket needs an Accept=yes connection; not starting\n",
+                unit_name_or_unknown(unit));
+        if (pipefd[0] >= 0) { close(pipefd[0]); close(pipefd[1]); }
+        return -1;
+    }
+
     pid_t pid = fork();
     if (pid == 0) {
         if (pipefd[0] >= 0)
             close(pipefd[0]);
         setpgid(0, 0);   /* own process group, so stop/restart can signal the whole service */
         apply_unit_environment(unit);
+        if (apply_unit_stdio(unit) < 0) {
+            int err = errno;
+            if (pipefd[1] >= 0) {
+                ssize_t w = write(pipefd[1], &err, sizeof(err));
+                (void)w;
+            }
+            _exit(127);
+        }
         if (n_listen > 0) {
             /* Keep the exec-status pipe out of the way of fds 3.., then move the sockets there
              * (dup2 clears FD_CLOEXEC) via a safe range so overlapping numbers cannot clobber each other. */

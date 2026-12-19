@@ -43,7 +43,7 @@ cat > "$UNITS/agent.service" <<EOF_SERVICE
 Description=Socket-activated service that reports its environment
 
 [Service]
-ExecStart=/bin/sh -c 'printf "%s" "\$SSH_AUTH_SOCK" > "$OUT"'
+ExecStart=/bin/sh -c 'printf "%s" "\$SSH_AUTH_SOCK" > "$OUT.tmp" && mv "$OUT.tmp" "$OUT"'
 EOF_SERVICE
 
 XDG_RUNTIME_DIR="$RUNTIME" "$BIN" --unit-dir "$UNITS" --no-timers --run-for-sec 6 >"$LOG" 2>&1 &

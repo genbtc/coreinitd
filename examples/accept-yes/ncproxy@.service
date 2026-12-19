@@ -1,0 +1,10 @@
+# netcat cannot adopt an inherited descriptor, but with StandardInput=socket the client
+# connection is the process's stdin/stdout (and stderr), so plain `nc` becomes a proxy:
+# everything the client sends goes to 127.0.0.1:8080 and the replies come back.
+# Change the backend host/port to taste.
+[Unit]
+Description=netcat proxy for connection %i
+
+[Service]
+ExecStart=/usr/bin/nc 127.0.0.1 8080
+StandardInput=socket

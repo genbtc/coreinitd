@@ -448,6 +448,12 @@ static void on_service_event(Unit *unit, ServiceEvent ev, void *userdata) {
     }
 }
 
+/* The client connection of an Accept=yes instance, for StandardInput=socket (see spawn_env.c). */
+static int connection_fd_for(const Unit *unit) {
+    AcceptInstance *inst = find_instance(unit);
+    return inst ? inst->fd : -1;
+}
+
 /* Listening sockets of `service`, for the LISTEN_FDS protocol (see service_manager.h). */
 static int provide_fds(const Unit *service, int *fds, const char **names, int max) {
     for (AcceptInstance *i = instances; i; i = i->next)
@@ -591,6 +597,7 @@ int socket_activation_start(sd_event *event, Unit *units, size_t unit_count) {
     unit_total = unit_count;
     event_for_timers = event;
     service_manager_set_fd_provider(provide_fds);
+    spawn_set_stdio_provider(connection_fd_for);
     service_manager_set_observer(on_service_event, NULL);
 
     fprintf(stderr, "[socket_activation] Scanning %zu loaded unit(s) for socket activation\n",
@@ -738,6 +745,7 @@ void socket_activation_stop(void) {
         sweep_source = sd_event_source_unref(sweep_source);
     socket_count = 0;
     service_manager_set_fd_provider(NULL);
+    spawn_set_stdio_provider(NULL);
     event_for_timers = NULL;
     all_units = NULL;
     unit_total = 0;

@@ -323,6 +323,8 @@ pid_t exec_spawn_command(const Unit *unit, const char *command, const ExecContex
     if (pid == 0) {
         setpgid(0, 0);               /* own group, so a timeout can kill helpers it spawned */
         apply_unit_environment(unit);
+        if (apply_unit_stdio(unit) < 0)
+            _exit(127);
         set_ctx_env(ctx);
         exec_replace_process(command);
         _exit(127);

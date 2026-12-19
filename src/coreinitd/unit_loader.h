@@ -63,6 +63,9 @@ typedef struct {
     UnitStringList environment;
     UnitStringList ambient_capabilities;
     char kill_mode[32];
+    char standard_input[UNIT_VALUE_LEN];    /* StandardInput=null|socket|file:PATH */
+    char standard_output[UNIT_VALUE_LEN];   /* StandardOutput=inherit|null|socket|file:|append:|truncate: */
+    char standard_error[UNIT_VALUE_LEN];    /* StandardError=  (same values; inherit = like StandardOutput) */
     char restart[32];
     UnitStringList restart_force_exit_status;
     char restart_sec[32];

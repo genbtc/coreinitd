@@ -1,5 +1,6 @@
 #include "spawn_env.h"
 #include <ctype.h>
+#include <strings.h>
 #include <pwd.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -228,4 +229,155 @@ int apply_unit_environment(const Unit *unit) {
     }
 
     return rc;
+}
+
+/* ---- StandardInput= / StandardOutput= / StandardError= ---------------------------------- */
+
+#include <fcntl.h>
+#include <errno.h>
+
+static SpawnStdioProvider stdio_provider = NULL;
+
+void spawn_set_stdio_provider(SpawnStdioProvider fn) {
+    stdio_provider = fn;
+}
+
+int spawn_connection_fd(const Unit *unit) {
+    return stdio_provider ? stdio_provider(unit) : -1;
+}
+
+int unit_stdio_wants_socket(const Unit *unit) {
+    return unit && unit->type == UNIT_SERVICE &&
+           (strcasecmp(unit->standard_input, "socket") == 0 || strcasecmp(unit->standard_output, "socket") == 0 ||
+            strcasecmp(unit->standard_error, "socket") == 0);
+}
+
+/* Make `fd` the stream `target`; consumes fd if `close_src`. */
+static int place_fd(int fd, int target, int close_src) {
+    if (fd == target) {
+        int fl = fcntl(fd, F_GETFD);
+        return fl >= 0 && fcntl(fd, F_SETFD, fl & ~FD_CLOEXEC) == 0 ? 0 : -1;
+    }
+    int rc = dup2(fd, target) < 0 ? -1 : 0;
+    int saved = errno;
+    if (close_src && fd > 2)
+        close(fd);
+    errno = saved;
+    return rc;
+}
+
+static int open_stdio_path(const Unit *unit, const char *spec, int flags, int *fd) {
+    char path[UNIT_VALUE_LEN];
+    if (expand_specifiers(spec, path, sizeof(path), unit->name) != 0 || path[0] != '/') {
+        fprintf(stderr, "[spawn_env] %s: stdio path \"%s\" must be absolute\n", unit->name, spec);
+        errno = EINVAL;
+        return -1;
+    }
+    *fd = open(path, flags | O_CLOEXEC, 0644);
+    if (*fd < 0) {
+        fprintf(stderr, "[spawn_env] %s: cannot open %s: %s\n", unit->name, path, strerror(errno));
+        return -1;
+    }
+    return 0;
+}
+
+/* Open the stream described by `spec`; *redirected = 1 if it differs from coreinitd's own. */
+static int open_stdio_target(const Unit *unit, const char *spec, int is_input, int conn, int *fd, int *owned,
+                             int *redirected) {
+    *owned = 1;
+    *redirected = 1;
+    if (!spec[0] || strcasecmp(spec, "inherit") == 0) {
+        if (is_input) {
+            *fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+            return *fd < 0 ? -1 : 0;
+        }
+        *owned = 0;
+        *redirected = 0;
+        *fd = -1;
+        return 0;
+    }
+    if (strcasecmp(spec, "null") == 0) {
+        *fd = open("/dev/null", is_input ? O_RDONLY | O_CLOEXEC : O_WRONLY | O_CLOEXEC);
+        return *fd < 0 ? -1 : 0;
+    }
+    if (strcasecmp(spec, "socket") == 0) {
+        if (conn >= 0) {
+            *fd = conn;
+            *owned = 0;
+            return 0;
+        }
+        fprintf(stderr, "[spawn_env] %s: no Accept=yes connection for \"socket\"; using /dev/null\n", unit->name);
+        *fd = open("/dev/null", is_input ? O_RDONLY | O_CLOEXEC : O_WRONLY | O_CLOEXEC);
+        return *fd < 0 ? -1 : 0;
+    }
+    if (is_input && strncasecmp(spec, "file:", 5) == 0)
+        return open_stdio_path(unit, spec + 5, O_RDONLY, fd);
+    if (!is_input && strncasecmp(spec, "file:", 5) == 0)
+        return open_stdio_path(unit, spec + 5, O_WRONLY | O_CREAT | O_TRUNC, fd);
+    if (!is_input && strncasecmp(spec, "truncate:", 9) == 0)
+        return open_stdio_path(unit, spec + 9, O_WRONLY | O_CREAT | O_TRUNC, fd);
+    if (!is_input && strncasecmp(spec, "append:", 7) == 0)
+        return open_stdio_path(unit, spec + 7, O_WRONLY | O_CREAT | O_APPEND, fd);
+
+    fprintf(stderr, "[spawn_env] %s: %s=%s is not implemented; %s\n", unit->name,
+            is_input ? "StandardInput" : "StandardOutput/StandardError", spec,
+            is_input ? "using /dev/null" : "inheriting coreinitd's output");
+    if (is_input) {
+        *fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+        return *fd < 0 ? -1 : 0;
+    }
+    *owned = 0;
+    *redirected = 0;
+    *fd = -1;
+    return 0;
+}
+
+int apply_unit_stdio(const Unit *unit) {
+    if (!unit || unit->type != UNIT_SERVICE)
+        return 0;
+
+    int conn = spawn_connection_fd(unit);
+    if (conn >= 0 && conn <= 2) {                 /* keep it clear of the streams we are about to replace */
+        int moved = fcntl(conn, F_DUPFD_CLOEXEC, 3);
+        if (moved < 0)
+            return -1;
+        conn = moved;
+    }
+
+    int stdin_socket = strcasecmp(unit->standard_input, "socket") == 0;
+    const char *out_spec = unit->standard_output;
+    const char *err_spec = unit->standard_error;
+    if (stdin_socket) {                           /* inetd style: the connection carries the output too */
+        if (!out_spec[0] || strcasecmp(out_spec, "inherit") == 0)
+            out_spec = "socket";
+        if (!err_spec[0] || strcasecmp(err_spec, "inherit") == 0)
+            err_spec = "socket";
+    }
+
+    int fd, owned, redirected;
+
+    if (open_stdio_target(unit, unit->standard_input, 1, conn, &fd, &owned, &redirected) < 0)
+        return -1;
+    if (place_fd(fd, STDIN_FILENO, owned) < 0)
+        return -1;
+
+    int out_redirected = 0;
+    if (open_stdio_target(unit, out_spec, 0, conn, &fd, &owned, &redirected) < 0)
+        return -1;
+    if (redirected) {
+        if (place_fd(fd, STDOUT_FILENO, owned) < 0)
+            return -1;
+        out_redirected = 1;
+    }
+
+    if (!err_spec[0] || strcasecmp(err_spec, "inherit") == 0) {
+        if (out_redirected && dup2(STDOUT_FILENO, STDERR_FILENO) < 0)      /* stderr follows stdout */
+            return -1;
+        return 0;
+    }
+    if (open_stdio_target(unit, err_spec, 0, conn, &fd, &owned, &redirected) < 0)
+        return -1;
+    if (redirected && place_fd(fd, STDERR_FILENO, owned) < 0)
+        return -1;
+    return 0;
 }
