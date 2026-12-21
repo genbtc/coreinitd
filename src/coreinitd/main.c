@@ -56,6 +56,34 @@ typedef struct {
 #include "event_loop.h"
 
 
+/* The socket unit that activates `service` (its Service= names it, or foo.socket sits next to
+ * foo.service), if any. Such a service waits for its socket instead of starting at boot. */
+static const Unit *socket_for_service(const Unit *service) {
+    const char *sb = strrchr(service->name, '/');
+    sb = sb ? sb + 1 : service->name;
+    size_t slen = strlen(sb);
+    if (slen < 9 || strcmp(sb + slen - 8, ".service") != 0)
+        return NULL;
+    for (size_t i = 0; i < unit_count; i++) {
+        const Unit *s = &loaded_units[i];
+        if (s->type != UNIT_SOCKET)
+            continue;
+        if (s->service[0]) {
+            const char *named = strrchr(s->service, '/');
+            named = named ? named + 1 : s->service;
+            if (strcmp(named, sb) == 0 || (!strchr(named, '.') && strncmp(named, sb, slen - 8) == 0 && strlen(named) == slen - 8))
+                return s;
+            continue;
+        }
+        const char *nb = strrchr(s->name, '/');
+        nb = nb ? nb + 1 : s->name;
+        size_t nlen = strlen(nb);
+        if (nlen > 7 && strcmp(nb + nlen - 7, ".socket") == 0 && nlen - 7 == slen - 8 && strncmp(nb, sb, nlen - 7) == 0)
+            return s;
+    }
+    return NULL;
+}
+
 static const char *unit_type_name(UnitType type) {
     switch (type) {
         case UNIT_SERVICE: return "service";
@@ -623,6 +651,13 @@ int main(int argc, char **argv) {
 
         if (strstr(loaded_units[i].name, "@.service")) {
             fprintf(stderr, "[coreinitd] %s is a template; instances are created per connection\n", loaded_units[i].name);
+            continue;
+        }
+
+        const Unit *activator = cli.no_sockets ? NULL : socket_for_service(&loaded_units[i]);
+        if (activator) {
+            fprintf(stderr, "[coreinitd] Deferring socket-activated service %s (activated by %s)\n",
+                    loaded_units[i].name, activator->name);
             continue;
         }
 

@@ -1,0 +1,9 @@
+# Same idea with socat, which can read the inherited socket directly (FD:3).
+# Uses the template socat@.service.
+[Unit]
+Description=socat receiver socket (one service per client)
+
+[Socket]
+ListenStream=127.0.0.1:5598
+Accept=yes
+MaxConnections=16

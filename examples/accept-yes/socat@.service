@@ -1,0 +1,14 @@
+# Template service for socat.socket: copies what each client sends into its own file.
+# With StandardInput=socket the connection is also on stdin/stdout, so socat can use "-"
+# (the older form `socat -u FD:3 ...` works too, fd 3 is still passed).
+# Variants (replace the ExecStart= line):
+#   echo server:        ExecStart=/usr/bin/socat - EXEC:/bin/cat
+#   proxy to a backend: ExecStart=/usr/bin/socat - TCP:127.0.0.1:8080
+#   per-client handler: ExecStart=/usr/bin/socat - EXEC:/usr/local/bin/handler.sh
+[Unit]
+Description=socat receiver for connection %i
+
+[Service]
+ExecStartPre=/bin/mkdir -p /tmp/coreinitd-socat
+ExecStart=/usr/bin/socat -u - OPEN:/tmp/coreinitd-socat/%i.log,creat,append
+StandardInput=socket

@@ -1,0 +1,8 @@
+# Template service for netcat.socket. %i is the connection number (0, 1, 2, ...),
+# %n the instance unit name (netcat@0.service). The instance ends when its client
+# disconnects, which frees its slot.
+[Unit]
+Description=Netcat receiver for connection %i
+
+[Service]
+ExecStart=/usr/local/bin/netcat-receive.sh %i %n

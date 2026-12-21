@@ -1,0 +1,8 @@
+# netcat as a per-client proxy. Needs StandardInput=socket (see ncproxy@.service).
+[Unit]
+Description=Per-client netcat proxy socket
+
+[Socket]
+ListenStream=127.0.0.1:5597
+Accept=yes
+MaxConnections=16

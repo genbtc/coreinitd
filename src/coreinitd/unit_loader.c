@@ -123,6 +123,12 @@ static void parse_service_verb(Unit *out, const char *key, const char *val) {
         copy_value(out->exec_start, sizeof(out->exec_start), val);
     else if (strcasecmp(key, "ExecStartPost") == 0)
         append_value(&out->exec_start_post, val);
+    else if (strcasecmp(key, "StandardInput") == 0)
+        copy_value(out->standard_input, sizeof(out->standard_input), val);
+    else if (strcasecmp(key, "StandardOutput") == 0)
+        copy_value(out->standard_output, sizeof(out->standard_output), val);
+    else if (strcasecmp(key, "StandardError") == 0)
+        copy_value(out->standard_error, sizeof(out->standard_error), val);
     else if (strcasecmp(key, "KillMode") == 0)
         copy_value(out->kill_mode, sizeof(out->kill_mode), val);
     else if (strcasecmp(key, "MemoryDenyWriteExecute") == 0) {

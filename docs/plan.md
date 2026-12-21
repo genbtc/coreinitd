@@ -105,6 +105,14 @@ Implemented as described below, except: the default boot stays "start every serv
   runtime.
 - Tests: closure of a target, enable/disable round trip, missing target, cycle through a target.
 
+## Done since: stdio wiring (0.27)
+
+`StandardInput=` (`null` default, `socket`, `file:`), `StandardOutput=`/`StandardError=` (`inherit`, `null`,
+`socket`, `file:`, `append:`, `truncate:`) for all `Exec*=` commands of a service (`apply_unit_stdio` in
+`spawn_env.c`, connection fd supplied by `socket_activation` through `spawn_set_stdio_provider`); see
+`test-stdio.sh`. Still open: `tty*`, `data`/`StandardInputText=`, `fd:name`, and `journal`/`syslog` (need the
+logging backend, below).
+
 ## After those four
 
 Next candidates, roughly by value: `BindsTo=`/`Requisite=`/`Conflicts=`/`OnFailure=`; `Condition*=` /
