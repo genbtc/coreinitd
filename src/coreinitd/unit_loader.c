@@ -97,6 +97,30 @@ static void parse_unit_verb(Unit *out, const char *key, const char *val) {
         copy_value(out->start_limit_interval_sec, sizeof(out->start_limit_interval_sec), val);
 }
 
+static const char *const unit_directory_kinds[5] = {
+    "Runtime", "State", "Cache", "Logs", "Configuration"
+};
+
+/* RuntimeDirectory= ... ConfigurationDirectory= and their *DirectoryMode= settings. */
+static int parse_directory_verb(Unit *out, const char *key, const char *val) {
+    for (int k = 0; k < 5; k++) {
+        size_t n = strlen(unit_directory_kinds[k]);
+        if (strncasecmp(key, unit_directory_kinds[k], n) != 0 || strncasecmp(key + n, "Directory", 9) != 0)
+            continue;
+        const char *rest = key + n + 9;
+        if (*rest == '\0') {
+            size_t used = strlen(out->directories[k]);
+            snprintf(out->directories[k] + used, sizeof(out->directories[k]) - used, "%s%s", used ? " " : "", val);
+            return 1;
+        }
+        if (strcasecmp(rest, "Mode") == 0) {
+            copy_value(out->directory_modes[k], sizeof(out->directory_modes[k]), val);
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static void parse_service_verb(Unit *out, const char *key, const char *val) {
     if (!out || !key || !val) return;
 
@@ -106,6 +130,38 @@ static void parse_service_verb(Unit *out, const char *key, const char *val) {
         copy_value(out->bus_name, sizeof(out->bus_name), val);
     else if (strcasecmp(key, "Environment") == 0)
         append_value(&out->environment, val);
+    else if (strcasecmp(key, "EnvironmentFile") == 0)
+        append_value(&out->environment_file, val);
+    else if (strcasecmp(key, "ExecCondition") == 0)
+        append_value(&out->exec_condition, val);
+    else if (strcasecmp(key, "User") == 0)
+        copy_value(out->user, sizeof(out->user), val);
+    else if (strcasecmp(key, "Group") == 0)
+        copy_value(out->group, sizeof(out->group), val);
+    else if (strcasecmp(key, "SupplementaryGroups") == 0) {
+        size_t used = strlen(out->supplementary_groups);          /* repeated lines accumulate */
+        snprintf(out->supplementary_groups + used, sizeof(out->supplementary_groups) - used, "%s%s", used ? " " : "", val);
+    }
+    else if (strcasecmp(key, "WorkingDirectory") == 0)
+        copy_value(out->working_directory, sizeof(out->working_directory), val);
+    else if (strcasecmp(key, "RootDirectory") == 0)
+        copy_value(out->root_directory, sizeof(out->root_directory), val);
+    else if (strcasecmp(key, "UMask") == 0)
+        copy_value(out->umask_value, sizeof(out->umask_value), val);
+    else if (strcasecmp(key, "Nice") == 0)
+        copy_value(out->nice_value, sizeof(out->nice_value), val);
+    else if (strcasecmp(key, "OOMScoreAdjust") == 0)
+        copy_value(out->oom_score_adjust, sizeof(out->oom_score_adjust), val);
+    else if (strcasecmp(key, "LimitNOFILE") == 0)
+        copy_value(out->limit_nofile, sizeof(out->limit_nofile), val);
+    else if (strcasecmp(key, "LimitCORE") == 0)
+        copy_value(out->limit_core, sizeof(out->limit_core), val);
+    else if (strcasecmp(key, "LimitNPROC") == 0)
+        copy_value(out->limit_nproc, sizeof(out->limit_nproc), val);
+    else if (strcasecmp(key, "RuntimeDirectoryPreserve") == 0)
+        copy_value(out->runtime_directory_preserve, sizeof(out->runtime_directory_preserve), val);
+    else if (parse_directory_verb(out, key, val))
+        ;
     else if (strcasecmp(key, "ExecReload") == 0)
         append_value(&out->exec_reload, val);
     else if (strcasecmp(key, "ExecStartPre") == 0)

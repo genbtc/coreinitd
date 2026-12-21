@@ -24,6 +24,7 @@ struct ExecSeq {
     int failures;
     int ignoring;           /* the running command has the '-' prefix */
     int timed_out;
+    int skipped;            /* ExecCondition= exited 1-254: the unit is skipped, not failed */
     pid_t pid;              /* running command, or -1 */
     sd_event_source *timer;
 
@@ -60,7 +61,7 @@ static void finish(ExecSeq *seq) {
     unlink_seq(seq);
     ExecSeqDone done = seq->done;
     void *ud = seq->userdata;
-    int failures = seq->failures;
+    int failures = seq->skipped ? EXEC_SEQ_SKIPPED : seq->failures;
     free(seq);
     if (done)
         done(ud, failures);
@@ -135,6 +136,7 @@ static void step(ExecSeq *seq) {
             continue;
         }
 
+        seq->ctx.exec_flags = prefix.flags;
         pid_t pid = exec_spawn_command(seq->unit, command, &seq->ctx);
         if (pid < 0) {
             if (record_result(seq, 0))
@@ -172,6 +174,13 @@ int exec_seq_reap(pid_t pid, int status) {
                 fprintf(stderr, "[exec_hooks] %s exited with status %d\n", seq->label, WEXITSTATUS(status));
             else if (WIFSIGNALED(status))
                 fprintf(stderr, "[exec_hooks] %s killed by signal %d\n", seq->label, WTERMSIG(status));
+        }
+
+        if (!ok && !seq->timed_out && !seq->ignoring && strcmp(seq->label, "ExecCondition") == 0 &&
+            WIFEXITED(status) && WEXITSTATUS(status) >= 1 && WEXITSTATUS(status) <= 254) {
+            seq->skipped = 1;                /* condition not met: stop here, without a failure */
+            finish(seq);
+            return 1;
         }
 
         if (record_result(seq, ok))

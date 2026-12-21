@@ -47,6 +47,24 @@ int apply_unit_stdio(const Unit *unit);
 /* Does the unit ask for a socket connection on its stdio? */
 int unit_stdio_wants_socket(const Unit *unit);
 
+/*
+ * The launch context of a service child, applied after fork and before exec, in this order:
+ * identity variables (HOME/USER/LOGNAME/SHELL for User=), RuntimeDirectory= & co. (created and
+ * chowned while still root, $RUNTIME_DIRECTORY etc. set), EnvironmentFile= (overrides
+ * Environment=), LimitNOFILE/CORE/NPROC, Nice=, OOMScoreAdjust=, UMask=, RootDirectory= (chroot),
+ * SupplementaryGroups=/Group=/User= (needs root unless they name the current identity) and
+ * WorkingDirectory=. Returns 0, or -1 with errno set and a message logged.
+ * EXEC_FLAG_PRIVILEGED (command prefix '+' or '!') skips the user/group change.
+ */
+#define EXEC_FLAG_PRIVILEGED 0x1u   /* prefix + or !: keep root, skip User=/Group= */
+#define EXEC_FLAG_NO_EXPAND  0x2u   /* prefix :  no shell, no variable substitution */
+#define EXEC_FLAG_ARGV0      0x4u   /* prefix @  the word after the program is argv[0] */
+int apply_unit_exec_context(const Unit *unit, unsigned flags);
+
+/* Remove RuntimeDirectory= after the service stopped (see RuntimeDirectoryPreserve=). */
+void exec_cleanup_runtime_directories(const Unit *unit, int restarting);
+
+
 /* Registered by socket_activation: returns the client connection (fd) of an Accept=yes
  * instance, or -1 if the unit has none. */
 typedef int (*SpawnStdioProvider)(const Unit *unit);

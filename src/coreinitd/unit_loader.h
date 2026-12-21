@@ -61,6 +61,26 @@ typedef struct {
     char pid_file[UNIT_VALUE_LEN];  /* PIDFile= (parsed; used by Type=forking, TODO) */
     char bus_name[128];
     UnitStringList environment;
+    UnitStringList environment_file;        /* EnvironmentFile=[-]PATH (overrides Environment=) */
+    UnitStringList exec_condition;          /* ExecCondition= (exit 1-254: skip the unit, 255/other: fail) */
+
+    /* Launch context, applied in the forked child (see apply_unit_exec_context) */
+    char user[64];                          /* User=  name or numeric uid */
+    char group[64];                         /* Group= name or numeric gid */
+    char supplementary_groups[256];         /* SupplementaryGroups=  space separated */
+    char working_directory[UNIT_VALUE_LEN]; /* WorkingDirectory=[-]PATH or ~ */
+    char root_directory[UNIT_VALUE_LEN];    /* RootDirectory= */
+    char umask_value[16];                   /* UMask=  octal */
+    char nice_value[16];                    /* Nice=  -20..19 */
+    char oom_score_adjust[16];              /* OOMScoreAdjust=  -1000..1000 */
+    char limit_nofile[40];                  /* LimitNOFILE=  N | infinity | SOFT:HARD */
+    char limit_core[40];                    /* LimitCORE= */
+    char limit_nproc[40];                   /* LimitNPROC= */
+    /* RuntimeDirectory=, StateDirectory=, CacheDirectory=, LogsDirectory=, ConfigurationDirectory=
+     * (space separated names relative to /run, /var/lib, /var/cache, /var/log, /etc) and their modes */
+    char directories[5][UNIT_VALUE_LEN];
+    char directory_modes[5][8];
+    char runtime_directory_preserve[16];    /* RuntimeDirectoryPreserve=  no | yes | restart */
     UnitStringList ambient_capabilities;
     char kill_mode[32];
     char standard_input[UNIT_VALUE_LEN];    /* StandardInput=null|socket|file:PATH */
