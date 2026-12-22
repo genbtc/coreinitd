@@ -547,6 +547,14 @@ static int spawn_main(ServiceEntry *entry, ServiceKind kind) {
             }
             _exit(127);
         }
+        if (apply_unit_exec_context(unit, prefix.flags) < 0) {
+            int err = errno;
+            if (pipefd[1] >= 0) {
+                ssize_t w = write(pipefd[1], &err, sizeof(err));
+                (void)w;
+            }
+            _exit(127);
+        }
         if (n_listen > 0) {
             /* Keep the exec-status pipe out of the way of fds 3.., then move the sockets there
              * (dup2 clears FD_CLOEXEC) via a safe range so overlapping numbers cannot clobber each other. */
@@ -573,7 +581,7 @@ static int spawn_main(ServiceEntry *entry, ServiceKind kind) {
         }
         if (kind == TYPE_NOTIFY && notify_path)
             setenv("NOTIFY_SOCKET", notify_path, 1);
-        int err = exec_replace_process(command);
+        int err = exec_replace_process_flags(command, prefix.flags);
         if (pipefd[1] >= 0) {
             ssize_t w = write(pipefd[1], &err, sizeof(err));
             (void)w;
@@ -740,6 +748,49 @@ static void forking_resolve(ServiceEntry *entry) {
     start_post(entry);
 }
 
+static void pre_done(void *ud, int failures);
+
+/* ExecCondition= exited 1-254: the start is skipped; the job still succeeds, the unit stays inactive. */
+static void condition_skipped(ServiceEntry *entry) {
+    fprintf(stderr, "[service_manager] Skipping %s: ExecCondition= not met\n", unit_name_or_unknown(entry->unit));
+    cancel_seq(entry);
+    cancel_source(&entry->start_timer);
+    entry->phase = PHASE_NONE;
+    entry->state = SERVICE_INACTIVE;
+    entry->pid = -1;
+    entry->stopping = 0;
+    entry->mark_failed = 0;
+    entry->start_failure = 0;
+    emit(entry, SERVICE_EVENT_STARTED);
+    emit(entry, SERVICE_EVENT_STOPPED);
+}
+
+static void condition_done(void *ud, int failures) {
+    ServiceEntry *entry = ud;
+    entry->seq = NULL;
+
+    if (failures == EXEC_SEQ_SKIPPED) {
+        condition_skipped(entry);
+        return;
+    }
+    if (failures > 0) {
+        start_failed(entry, SYNTHETIC_FAILURE, "ExecCondition failed");
+        return;
+    }
+
+    int timeout = start_timeout_sec(entry->unit);
+    if (service_kind(entry->unit) == TYPE_ONESHOT && !entry->unit->timeout_start_sec[0])
+        timeout = 0;
+    ExecSeq *s = NULL;
+    if (exec_seq_start(entry->unit, &entry->unit->exec_start_pre, "ExecStartPre", timeout > 0 ? timeout : 3600, 1,
+                       NULL, pre_done, entry, &s) < 0) {
+        start_failed(entry, SYNTHETIC_FAILURE, "cannot run ExecStartPre");
+        return;
+    }
+    if (s)
+        entry->seq = s;
+}
+
 static void pre_done(void *ud, int failures) {
     ServiceEntry *entry = ud;
     entry->seq = NULL;
@@ -839,9 +890,9 @@ static int begin_start(ServiceEntry *entry) {
     arm_timer(entry, &entry->start_timer, timeout, on_start_timeout);
 
     ExecSeq *s = NULL;
-    if (exec_seq_start(unit, &unit->exec_start_pre, "ExecStartPre", timeout > 0 ? timeout : 3600, 1, NULL,
-                       pre_done, entry, &s) < 0) {
-        start_failed(entry, SYNTHETIC_FAILURE, "cannot run ExecStartPre");
+    if (exec_seq_start(unit, &unit->exec_condition, "ExecCondition", timeout > 0 ? timeout : 3600, 1, NULL,
+                       condition_done, entry, &s) < 0) {
+        start_failed(entry, SYNTHETIC_FAILURE, "cannot run ExecCondition");
         return 0;
     }
     if (s)
@@ -948,6 +999,8 @@ static void finalize(ServiceEntry *entry) {
     if (!user_stop && entry->phase == PHASE_NONE && entry->state != SERVICE_ACTIVE &&
         !entry->restart_timer && restart_policy_allows(entry->unit, status))
         schedule_restart(entry);
+
+    exec_cleanup_runtime_directories(entry->unit, entry->restart_timer != NULL);
 }
 
 /* The main process ended on its own (not because of a stop request or failed start). */

@@ -206,7 +206,7 @@ static void sleep_ms(long ms) {
 }
 
 const char *exec_parse_prefix(const char *raw, ExecPrefix *prefix) {
-    ExecPrefix none = { 0, 0 };
+    ExecPrefix none = { 0, 0u };
     if (prefix)
         *prefix = none;
     if (!raw)
@@ -220,8 +220,12 @@ const char *exec_parse_prefix(const char *raw, ExecPrefix *prefix) {
             continue;
         if (*raw == '-')
             prefix->ignore_failure = 1;
-        else
-            prefix->unsupported = 1;
+        else if (*raw == '+' || *raw == '!')
+            prefix->flags |= EXEC_FLAG_PRIVILEGED;
+        else if (*raw == ':')
+            prefix->flags |= EXEC_FLAG_NO_EXPAND;
+        else if (*raw == '@')
+            prefix->flags |= EXEC_FLAG_ARGV0;
     }
 
     while (isspace((unsigned char)*raw))
@@ -272,19 +276,26 @@ int exec_command_is_direct(const char *command) {
 }
 
 int exec_replace_process(const char *command) {
+    return exec_replace_process_flags(command, 0);
+}
+
+int exec_replace_process_flags(const char *command, unsigned flags) {
     /* The manager blocks SIGCHLD/SIGINT/SIGTERM for its signalfd-style event loop, and a blocked
      * mask survives exec: without this a service would never see SIGTERM. */
     sigset_t none;
     sigemptyset(&none);
     sigprocmask(SIG_SETMASK, &none, NULL);
 
-    if (exec_command_is_direct(command)) {
+    if ((flags & (EXEC_FLAG_NO_EXPAND | EXEC_FLAG_ARGV0)) || exec_command_is_direct(command)) {
         char storage[UNIT_VALUE_LEN * 4];
         char *argv[EXEC_MAX_WORDS + 1];
         int argc = exec_split_words(command, storage, sizeof(storage), argv, EXEC_MAX_WORDS);
         if (argc > 0) {
             argv[argc] = NULL;
-            execvp(argv[0], argv);
+            if ((flags & EXEC_FLAG_ARGV0) && argc >= 2)
+                execvp(argv[0], argv + 1);      /* @program argv0 args... */
+            else
+                execvp(argv[0], argv);
             int saved = errno;
             perror("[exec_hooks] exec");
             return saved;
@@ -325,8 +336,10 @@ pid_t exec_spawn_command(const Unit *unit, const char *command, const ExecContex
         apply_unit_environment(unit);
         if (apply_unit_stdio(unit) < 0)
             _exit(127);
+        if (apply_unit_exec_context(unit, ctx ? ctx->exec_flags : 0) < 0)
+            _exit(127);
         set_ctx_env(ctx);
-        exec_replace_process(command);
+        exec_replace_process_flags(command, ctx ? ctx->exec_flags : 0);
         _exit(127);
     }
 
@@ -441,7 +454,11 @@ int exec_run_list(const Unit *unit, const UnitStringList *list, const char *labe
         if (argc > 0 && exec_try_builtin(argv, argc, &status))
             rc = status;
         else
-            rc = run_shell_command(unit, command, label, timeout_sec, ctx);
+        {
+            ExecContext local = ctx ? *ctx : (ExecContext){ 0 };
+            local.exec_flags = prefix.flags;
+            rc = run_shell_command(unit, command, label, timeout_sec, &local);
+        }
 
         if (rc != 0) {
             if (prefix.ignore_failure) {

@@ -162,11 +162,13 @@ int main(void) {
         const char *rest = exec_parse_prefix("  -@+ /bin/true  x", &px);
         expect_str("prefix rest", rest, "/bin/true  x");
         expect_int("prefix ignore_failure", px.ignore_failure, 1);
-        expect_int("prefix unsupported", px.unsupported, 1);
+        expect_int("prefix flags", (int)px.flags, (int)(EXEC_FLAG_ARGV0 | EXEC_FLAG_PRIVILEGED));
         rest = exec_parse_prefix("/bin/true", &px);
         expect_str("no prefix rest", rest, "/bin/true");
         expect_int("no prefix ignore", px.ignore_failure, 0);
-        expect_int("no prefix unsupported", px.unsupported, 0);
+        expect_int("no prefix flags", (int)px.flags, 0);
+        rest = exec_parse_prefix(":!/bin/true", &px);
+        expect_int("colon/bang flags", (int)px.flags, (int)(EXEC_FLAG_NO_EXPAND | EXEC_FLAG_PRIVILEGED));
         rest = exec_parse_prefix("-", &px);
         expect_str("prefix only", rest, "");
     }

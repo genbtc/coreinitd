@@ -4,6 +4,7 @@
 #include <stddef.h>
 #include <sys/types.h>
 #include "unit_loader.h"
+#include "spawn_env.h"
 
 /*
  * Environment of the manager itself.
@@ -64,14 +65,20 @@ int exec_replace_process(const char *command);
 
 /*
  * Command prefixes of an Exec*= line, as in systemd.exec(5): any mix of `-` `@` `+` `!` `:`
- * in front of the command. Only `-` (ignore failure) changes behaviour today; the others are
- * accepted and ignored (`@` argv[0] override, `+`/`!` privilege levels, `:` no variable
- * substitution), because commands run through /bin/sh and coreinitd does not drop privileges yet.
+ * in front of the command.
+ *   -  a failure is ignored
+ *   @  the word after the program is passed as argv[0] (`@/bin/sleep mysleep 10`)
+ *   +  run with full privileges: User=/Group= are not applied to this command
+ *   !  like + (no ambient-capability / sandbox distinction here yet)
+ *   :  no variable substitution: the words are executed directly, `$` stays literal
  */
 typedef struct {
     int ignore_failure;       /* '-' */
-    int unsupported;          /* '@', '+', '!' or ':' was present (accepted, not honoured) */
+    unsigned flags;           /* EXEC_FLAG_* from '@' '+' '!' ':' */
 } ExecPrefix;
+
+/* Like exec_replace_process() with the EXEC_FLAG_ARGV0 / EXEC_FLAG_NO_EXPAND behaviour. */
+int exec_replace_process_flags(const char *command, unsigned flags);
 
 /* Parse the prefixes of `raw`; returns a pointer to the command text after them. */
 const char *exec_parse_prefix(const char *raw, ExecPrefix *prefix);
@@ -82,6 +89,7 @@ typedef struct {
     const char *service_result; /* $SERVICE_RESULT: success, exit-code, signal */
     const char *exit_code;      /* $EXIT_CODE: exited, killed */
     const char *exit_status;    /* $EXIT_STATUS: exit code or signal name/number */
+    unsigned exec_flags;        /* EXEC_FLAG_* of the command being run (set per command by the runners) */
 } ExecContext;
 
 /*

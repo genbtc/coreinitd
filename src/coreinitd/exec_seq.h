@@ -16,6 +16,10 @@
  */
 typedef struct ExecSeq ExecSeq;
 
+/* Passed to the done callback instead of a failure count when an ExecCondition= command exited
+ * with a status of 1-254: the unit is skipped (not an error). */
+#define EXEC_SEQ_SKIPPED (-1)
+
 /* Called once, with the number of failed commands (those not ignored by '-'). The sequence is
  * freed after the callback returns; the callback must not call exec_seq_cancel() on it. */
 typedef void (*ExecSeqDone)(void *userdata, int failures);

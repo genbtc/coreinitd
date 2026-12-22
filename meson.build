@@ -1,5 +1,5 @@
 project('coreinitd', 'c',
-  version : '0.27',
+  version : '0.28',
   default_options : ['warning_level=2', 'c_std=gnu11'])
 
 # Single source of truth for the version printed by `coreinitd --version`.
@@ -269,6 +269,13 @@ test('exec-runner',
 
 test('stdio',
   find_program('tests/test-stdio.sh'),
+  env: {'COREINITD_BIN': coreinitd.full_path()},
+  workdir: meson.project_source_root(),
+  timeout: 60,
+  depends: coreinitd)
+
+test('launch-env',
+  find_program('tests/test-launch-env.sh'),
   env: {'COREINITD_BIN': coreinitd.full_path()},
   workdir: meson.project_source_root(),
   timeout: 60,
