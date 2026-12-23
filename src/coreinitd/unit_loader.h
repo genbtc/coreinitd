@@ -126,6 +126,13 @@ typedef struct {
     char on_boot_sec[32];
     char on_active_sec[32];
     char timer_unit[128];
+    UnitStringList on_calendar, on_active, on_boot, on_startup, on_unit_active, on_unit_inactive;
+    int persistent;                 /* Persistent=yes */
+    int remain_after_elapse_no;     /* RemainAfterElapse=no */
+    int wake_system;                /* WakeSystem=yes (parsed; coreinitd cannot wake the system) */
+    int fixed_random_delay;         /* FixedRandomDelay=yes */
+    char accuracy_sec[32];          /* AccuracySec= (default 100ms) */
+    char randomized_delay_sec[32];  /* RandomizedDelaySec= (default 0) */
 
     // [Install] verbs
     UnitStringList wanted_by;

@@ -1,6 +1,7 @@
 #include "unit_loader.h"
 #include "unit_verbs.h"
 #include <stdio.h>
+#include <stddef.h>
 #include <string.h>
 #include <strings.h>
 #include <stdlib.h>
@@ -312,10 +313,39 @@ int unit_add_dependency(Unit *unit, int strong, const char *name) {
 static void parse_timer_verb(Unit *out, const char *key, const char *val) {
     if (!out || !key || !val) return;
 
+    static const struct { const char *key; size_t off; } lists[] = {
+        { "OnCalendar", offsetof(Unit, on_calendar) }, { "OnActiveSec", offsetof(Unit, on_active) },
+        { "OnBootSec", offsetof(Unit, on_boot) }, { "OnStartupSec", offsetof(Unit, on_startup) },
+        { "OnUnitActiveSec", offsetof(Unit, on_unit_active) },
+        { "OnUnitInactiveSec", offsetof(Unit, on_unit_inactive) },
+    };
+    for (size_t i = 0; i < sizeof(lists) / sizeof(lists[0]); i++) {
+        if (strcasecmp(key, lists[i].key) != 0)
+            continue;
+        UnitStringList *l = (UnitStringList *)((char *)out + lists[i].off);
+        if (!*val)
+            l->count = 0;                    /* an empty assignment resets the list */
+        else
+            append_value(l, val);
+        break;
+    }
+
     if (strcasecmp(key, "OnBootSec") == 0)
         copy_value(out->on_boot_sec, sizeof(out->on_boot_sec), val);
     else if (strcasecmp(key, "OnUnitActiveSec") == 0)
         copy_value(out->on_active_sec, sizeof(out->on_active_sec), val);
+    else if (strcasecmp(key, "Persistent") == 0)
+        out->persistent = parse_bool(val);
+    else if (strcasecmp(key, "RemainAfterElapse") == 0)
+        out->remain_after_elapse_no = !parse_bool(val);
+    else if (strcasecmp(key, "WakeSystem") == 0)
+        out->wake_system = parse_bool(val);
+    else if (strcasecmp(key, "FixedRandomDelay") == 0)
+        out->fixed_random_delay = parse_bool(val);
+    else if (strcasecmp(key, "AccuracySec") == 0)
+        copy_value(out->accuracy_sec, sizeof(out->accuracy_sec), val);
+    else if (strcasecmp(key, "RandomizedDelaySec") == 0)
+        copy_value(out->randomized_delay_sec, sizeof(out->randomized_delay_sec), val);
     else if (strcasecmp(key, "Unit") == 0)
         copy_value(out->timer_unit, sizeof(out->timer_unit), val);
 }
