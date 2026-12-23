@@ -9,7 +9,7 @@ one or a few reviewable PRs, each with tests and a version bump.
 normal and ASan/UBSan suites are clean; coreinitd has run as the author's real `--user` session for a few
 weeks with daily services (gpg-agent, a socket service, a timer).
 
-## Done (0.1 - 0.28)
+## Done (0.1 - 0.29)
 
 - Unit loading (continuation lines, bounded reads, drop-ins), `Environment=`, `%` specifiers, `systemctl set-environment` handled in-daemon.
 - Control socket: start/stop/restart/reload/status/set-environment with deferred replies; graceful shutdown.
@@ -21,14 +21,8 @@ weeks with daily services (gpg-agent, a socket service, a timer).
 - Template units: `foo@bar.service` instantiated on demand (also by `start foo@bar` and dependencies).
 - Stdio: `StandardInput/Output/Error=` (`null`, `socket`, `file:`, `append:`, `truncate:`).
 - Launch context (0.28): `User=`, `Group=`, `SupplementaryGroups=`, `WorkingDirectory=`, `RootDirectory=`, `EnvironmentFile=`, `UMask=`, `Nice=`, `OOMScoreAdjust=`, `LimitNOFILE/CORE/NPROC=`, `Runtime/State/Cache/Logs/ConfigurationDirectory=` with modes and `RuntimeDirectoryPreserve=`.
+- Dependencies and failure handling (0.29): `BindsTo=`, `Requisite=`, `Conflicts=`, `OnFailure=`, `StopWhenUnneeded=`, `RefuseManualStart/Stop=`, `JobTimeoutSec=`, `StartLimitAction=`, `Condition*=`/`Assert*=` (see `condition.c`), a sliding `StartLimitIntervalSec=` window, `RestartPreventExitStatus=`, `SendSIGKILL=`, `SuccessExitStatus=` ranges and signal names.
 - Timers (`OnBootSec=`, `OnUnitActiveSec=`, ...) in the main event loop.
-
-## 0.29 - dependencies and failure handling
-
-- `BindsTo=`, `Requisite=`, `Conflicts=`, `OnFailure=`, `StopWhenUnneeded=`, `RefuseManualStart=`, `JobTimeoutSec=`, `StartLimitAction=`.
-- `Condition*=` and `Assert*=` (path/file/directory/environment/host checks first), with "skipped" results reported by `status`.
-- `StartLimitIntervalSec=` as a real sliding window instead of a plain count.
-- `RestartPreventExitStatus=`, `SendSIGKILL=`, `SuccessExitStatus=` completeness.
 
 ## 0.30 - timers and sockets
 

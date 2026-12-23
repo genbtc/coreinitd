@@ -82,7 +82,8 @@ int dependency_orders_before(const Unit *first, const Unit *second) {
 int dependency_depends_on(const Unit *unit, const Unit *target) {
     if (!unit || !target || unit == target)
         return 0;
-    return list_names(&unit->requires, target) || list_names(&unit->part_of, target);
+    return list_names(&unit->requires, target) || list_names(&unit->requisite, target) ||
+           list_names(&unit->part_of, target);
 }
 
 int dependency_next_name(const UnitStringList *list, size_t *cursor, char *name, size_t name_len) {
@@ -389,8 +390,8 @@ Unit **dependency_dependents(Unit *units, size_t count, const Unit *target, size
             if (u == target || seen[i] || u->type != UNIT_SERVICE)
                 continue;
             int hit = 0;
-            for (int w = 0; w < 2 && !hit; w++) {
-                const UnitStringList *list = w ? &u->part_of : &u->requires;
+            for (int w = 0; w < 3 && !hit; w++) {
+                const UnitStringList *list = w == 0 ? &u->requires : (w == 1 ? &u->part_of : &u->requisite);
                 size_t cursor = 0;
                 char name[UNIT_VALUE_LEN];
                 while (dependency_next_name(list, &cursor, name, sizeof(name)))

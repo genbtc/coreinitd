@@ -623,6 +623,7 @@ int main(int argc, char **argv) {
     // Services are started in dependency order (After=/Before=), and anything they
     // Require=/Want= is pulled in even if it would otherwise be socket-activated.
     service_manager_set_registry(loaded_units, unit_count, unit_count + COREINITD_MAX_INSTANCES);
+    service_manager_set_exit_handler(event_loop_request_shutdown);
     Unit *start_roots[COREINITD_MAX_UNITS_CAPACITY];
     size_t root_count = 0;
 

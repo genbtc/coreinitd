@@ -44,6 +44,17 @@ typedef struct {
     UnitStringList wants;
     UnitStringList before;
     int start_limit_burst;
+    UnitStringList binds_to;                /* BindsTo=: like Requires=, and stop when the target stops */
+    UnitStringList requisite;               /* Requisite=: must already be active, not pulled in */
+    UnitStringList conflicts;               /* Conflicts=: starting one stops the other */
+    UnitStringList on_failure;              /* OnFailure=: units started when this one fails */
+    UnitStringList conditions;              /* "ConditionXxx=[|!]value": unmet -> start skipped */
+    UnitStringList asserts;                 /* "AssertXxx=[|!]value": unmet -> start fails */
+    int stop_when_unneeded;
+    int refuse_manual_start;
+    int refuse_manual_stop;
+    char job_timeout_sec[32];
+    char start_limit_action[16];            /* StartLimitAction=none|exit (others unsupported) */
     char start_limit_interval_sec[32];
 
     // [Service] verbs
@@ -90,6 +101,8 @@ typedef struct {
     UnitStringList restart_force_exit_status;
     char restart_sec[32];
     UnitStringList success_exit_status;
+    UnitStringList restart_prevent_exit_status;
+    char send_sigkill[8];                   /* SendSIGKILL=no: never escalate to SIGKILL */
     char timeout_start_sec[32];
     char timeout_stop_sec[32];
     char slice[128];
