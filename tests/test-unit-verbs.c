@@ -46,8 +46,8 @@ int main(void) {
     expect_class("RuntimeDirectoryMode", UNIT_SECTION_SERVICE, "RuntimeDirectoryMode", VERB_CLASS_OK);
     expect_class("ExecCondition", UNIT_SECTION_SERVICE, "ExecCondition", VERB_CLASS_OK);
     expect_class("OnCalendar", UNIT_SECTION_TIMER, "OnCalendar", VERB_CLASS_UNIMPLEMENTED);
-    expect_class("Condition prefix", UNIT_SECTION_UNIT, "ConditionPathExists", VERB_CLASS_UNIMPLEMENTED);
-    expect_class("Assert prefix", UNIT_SECTION_UNIT, "AssertFileNotEmpty", VERB_CLASS_UNIMPLEMENTED);
+    expect_class("Condition prefix", UNIT_SECTION_UNIT, "ConditionPathExists", VERB_CLASS_OK);
+    expect_class("Assert prefix", UNIT_SECTION_UNIT, "AssertFileNotEmpty", VERB_CLASS_OK);
 
     /* Misplaced, unknown, vendor-extension and section-less keys. */
     expect_class("wrong section", UNIT_SECTION_SERVICE, "StartLimitBurst", VERB_CLASS_WRONG_SECTION);

@@ -4,9 +4,16 @@
 #include <string.h>
 #include "service_manager.h"
 #include "dependency.h"
+#include <strings.h>
+#include <systemd/sd-event.h>
+#include "event_loop.h"
+
+int parse_sec_to_int(const char *str, int *out);
 
 typedef enum { ITEM_PENDING, ITEM_RUNNING, ITEM_OK, ITEM_FAILED } ItemState;
 typedef enum { TXN_START, TXN_STOP } TxnKind;
+
+struct Txn;
 
 typedef struct {
     Unit *unit;
@@ -14,6 +21,8 @@ typedef struct {
     int broken;
     int root;
     char reason[160];
+    struct Txn *txn;
+    sd_event_source *timeout;     /* JobTimeoutSec= */
 } Item;
 
 typedef struct Txn {
@@ -76,14 +85,131 @@ static int unit_busy(const Unit *u) {
     return u->type == UNIT_TARGET ? u->target_active : service_manager_is_busy(u);
 }
 
+static int unit_is_up(const Unit *u) {
+    return u->type == UNIT_TARGET ? u->target_active : service_manager_is_active(u);
+}
+
+/* Requisite=: the units must already be active; they are not started for us. */
+static int requisite_failed(const Txn *t, size_t i) {
+    const Unit *u = t->items[i].unit;
+    size_t cursor = 0, count = 0;
+    char name[UNIT_VALUE_LEN];
+    Unit *known = service_manager_units(&count);
+    while (dependency_next_name(&u->requisite, &cursor, name, sizeof(name))) {
+        Unit *dep = dependency_find(known, count, name);
+        if (!dep || !unit_is_up(dep)) {
+            fprintf(stderr, "[job] Not starting %s: Requisite=%s is not active\n", uname(u), name);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int names_unit(const UnitStringList *list, const Unit *target) {
+    size_t count = 0, cursor = 0;
+    char name[UNIT_VALUE_LEN];
+    Unit *known = service_manager_units(&count);
+    while (dependency_next_name(list, &cursor, name, sizeof(name))) {
+        Unit *dep = dependency_find(known, count, name);
+        if (dep == target)
+            return 1;
+    }
+    return 0;
+}
+
+static int conflicts_with(const Unit *a, const Unit *b) {
+    return a != b && (names_unit(&a->conflicts, b) || names_unit(&b->conflicts, a));
+}
+
+static int job_stop_noresult(Unit *unit);
+
+/* Is something that needs `u` (Requires=/Wants=/BindsTo=/Requisite=) still up or being started? */
+static int is_needed(const Unit *u, const Unit *gone) {
+    size_t count = 0;
+    Unit *known = service_manager_units(&count);
+    for (size_t i = 0; known && i < count; i++) {
+        Unit *r = &known[i];
+        if (r == u || r == gone || !r->name[0] || (r->type != UNIT_SERVICE && r->type != UNIT_TARGET))
+            continue;
+        if (!unit_busy(r) && !job_unit_in_use(r))
+            continue;
+        if (names_unit(&r->requires, u) || names_unit(&r->wants, u) || names_unit(&r->binds_to, u) ||
+            names_unit(&r->requisite, u))
+            return 1;
+    }
+    return 0;
+}
+
+/* Reactions to a unit having stopped (or failed to start): BindsTo=, OnFailure=, StopWhenUnneeded=. */
+static void unit_gone_hook(Unit *unit) {
+    size_t count = 0;
+    Unit *known = service_manager_units(&count);
+    if (!known)
+        return;
+
+    for (size_t i = 0; i < count; i++) {
+        Unit *b = &known[i];
+        if (b == unit || !b->name[0] || (b->type != UNIT_SERVICE && b->type != UNIT_TARGET))
+            continue;
+        if (names_unit(&b->binds_to, unit) && unit_busy(b)) {
+            fprintf(stderr, "[job] Stopping %s: BindsTo=%s went away\n", uname(b), uname(unit));
+            job_stop_noresult(b);
+        }
+    }
+
+    if (unit->type == UNIT_SERVICE && service_manager_is_failed(unit)) {
+        size_t cursor = 0;
+        char name[UNIT_VALUE_LEN];
+        while (dependency_next_name(&unit->on_failure, &cursor, name, sizeof(name))) {
+            Unit *h = dependency_find(known, count, name);
+            if (!h || h == unit || unit_busy(h))
+                continue;
+            fprintf(stderr, "[job] %s failed; starting OnFailure=%s\n", uname(unit), name);
+            job_start(&h, 1, NULL, NULL);
+        }
+    }
+
+    /* things this unit pulled in that nobody needs any more */
+    for (int pass = 0; pass < 4; pass++) {
+        const UnitStringList *lists[4] = { &unit->requires, &unit->wants, &unit->binds_to, &unit->requisite };
+        size_t cursor = 0;
+        char name[UNIT_VALUE_LEN];
+        Unit *dep = NULL;
+        while (dependency_next_name(lists[pass], &cursor, name, sizeof(name))) {
+            dep = dependency_find(known, count, name);
+            if (dep && dep != unit && dep->stop_when_unneeded && unit_busy(dep) && !job_unit_in_use(dep) &&
+                !is_needed(dep, unit)) {
+                fprintf(stderr, "[job] Stopping %s: StopWhenUnneeded= and nothing needs it any more\n", uname(dep));
+                job_stop_noresult(dep);
+            }
+        }
+    }
+}
+
+static int on_job_timeout(sd_event_source *s, uint64_t usec, void *userdata);
+
+static void arm_job_timeout(Item *it) {
+    int sec = 0;
+    if (!event || !it->unit->job_timeout_sec[0] || parse_sec_to_int(it->unit->job_timeout_sec, &sec) != 0 || sec <= 0)
+        return;
+    uint64_t now;
+    if (sd_event_now(event, CLOCK_MONOTONIC, &now) < 0)
+        return;
+    if (sd_event_add_time(event, &it->timeout, CLOCK_MONOTONIC, now + (uint64_t)sec * 1000000, 0, on_job_timeout, it) < 0)
+        it->timeout = NULL;
+}
+
 static void launch(Txn *t, size_t i) {
     Item *it = &t->items[i];
     it->state = ITEM_RUNNING;       /* before the call: the event may arrive synchronously */
+    arm_job_timeout(it);
 
     if (it->unit->type == UNIT_TARGET) {
         it->unit->target_active = t->kind == TXN_START;
         fprintf(stderr, "[job] Target %s is now %s\n", uname(it->unit), it->unit->target_active ? "active" : "inactive");
         it->state = ITEM_OK;
+        if (t->kind == TXN_STOP)
+            unit_gone_hook(it->unit);
         return;
     }
 
@@ -106,6 +232,9 @@ static void launch(Txn *t, size_t i) {
 }
 
 static void txn_free(Txn *t) {
+    for (size_t i = 0; i < t->n; i++)
+        if (t->items[i].timeout)
+            sd_event_source_unref(t->items[i].timeout);
     free(t->items);
     free(t);
 }
@@ -140,6 +269,11 @@ static void pump(Txn *t) {
             if (t->kind == TXN_START) {
                 if (it->broken) {
                     fprintf(stderr, "[job] Not starting %s: %s\n", uname(it->unit), it->reason);
+                    it->state = ITEM_FAILED;
+                    t->need_pump = 1;
+                    continue;
+                }
+                if (requisite_failed(t, i)) {
                     it->state = ITEM_FAILED;
                     t->need_pump = 1;
                     continue;
@@ -214,6 +348,9 @@ static void on_service_event(Unit *unit, ServiceEvent ev, void *userdata) {
         t->need_pump = 1;
     }
 
+    if (ev == SERVICE_EVENT_STOPPED || ev == SERVICE_EVENT_START_FAILED)
+        unit_gone_hook(unit);
+
     /* Advance every transaction (a pump may complete and free the one being visited). */
     Txn *snapshot[64];
     size_t ns = 0;
@@ -226,6 +363,19 @@ static void on_service_event(Unit *unit, ServiceEvent ev, void *userdata) {
         if (alive)
             pump(snapshot[k]);
     }
+}
+
+static int on_job_timeout(sd_event_source *s, uint64_t usec, void *userdata) {
+    (void)usec;
+    Item *it = userdata;
+    sd_event_source_unref(s);
+    it->timeout = NULL;
+    if (it->state == ITEM_RUNNING) {
+        fprintf(stderr, "[job] Job for %s timed out (JobTimeoutSec=%s)\n", uname(it->unit), it->unit->job_timeout_sec);
+        it->state = ITEM_FAILED;
+        pump(it->txn);
+    }
+    return 0;
 }
 
 static void ensure_observer(void) {
@@ -252,6 +402,8 @@ static Txn *txn_new(TxnKind kind, size_t n, JobDone done, void *ud) {
 }
 
 static void txn_run(Txn *t) {
+    for (size_t i = 0; i < t->n; i++)
+        t->items[i].txn = t;
     t->next = txns;
     txns = t;
     pump(t);
@@ -272,7 +424,7 @@ int job_count(void) {
     return n;
 }
 
-int job_start(Unit *const *roots, size_t nroots, JobDone done, void *userdata) {
+static int job_start_nocheck(Unit *const *roots, size_t nroots, JobDone done, void *userdata) {
     if (!roots || nroots == 0)
         return -1;
     ensure_observer();
@@ -311,6 +463,91 @@ int job_start(Unit *const *roots, size_t nroots, JobDone done, void *userdata) {
                 t->items[i].root = 1;
     }
     free(plan);
+    txn_run(t);
+    return 0;
+}
+
+static Txn *stop_txn_for(Unit *const *targets, size_t ntargets, int with_dependents,
+                         JobDone done, void *ud);
+
+typedef struct {
+    Unit **roots;
+    size_t nroots;
+    JobDone done;
+    void *userdata;
+} ConflictCtx;
+
+static void conflicts_stopped(int ok, void *ud) {
+    ConflictCtx *cc = ud;
+    (void)ok;
+    int r = job_start_nocheck(cc->roots, cc->nroots, cc->done, cc->userdata);
+    if (r < 0 && cc->done)
+        cc->done(0, cc->userdata);
+    free(cc->roots);
+    free(cc);
+}
+
+/* Conflicts=: stop whatever conflicts with the start plan, then start. */
+int job_start(Unit *const *roots, size_t nroots, JobDone done, void *userdata) {
+    if (!roots || nroots == 0)
+        return -1;
+    size_t known_count = 0;
+    Unit *known = service_manager_units(&known_count);
+    if (!known)
+        return job_start_nocheck(roots, nroots, done, userdata);
+
+    size_t n = 0;
+    DependencyItem *plan = dependency_start_plan(known, known_count, roots, nroots, &n);
+    if (!plan)
+        return -1;
+    Unit **victims = calloc(known_count ? known_count : 1, sizeof(*victims));
+    size_t nv = 0;
+    int bad = !victims;
+    for (size_t i = 0; victims && i < n; i++) {
+        for (size_t k = 0; k < known_count; k++) {
+            Unit *c = &known[k];
+            if (!c->name[0] || !conflicts_with(plan[i].unit, c))
+                continue;
+            int in_plan = 0, dup = 0;
+            for (size_t j = 0; j < n; j++)
+                if (plan[j].unit == c) in_plan = 1;
+            if (in_plan) {
+                fprintf(stderr, "[job] Cannot start: %s conflicts with %s in the same transaction\n",
+                        uname(plan[i].unit), uname(c));
+                bad = 1;
+                continue;
+            }
+            if (!unit_busy(c))
+                continue;
+            for (size_t v = 0; v < nv; v++)
+                if (victims[v] == c) dup = 1;
+            if (!dup)
+                victims[nv++] = c;
+        }
+    }
+    free(plan);
+    if (bad || nv == 0) {
+        free(victims);
+        return bad ? -1 : job_start_nocheck(roots, nroots, done, userdata);
+    }
+
+    ensure_observer();
+    ConflictCtx *cc = calloc(1, sizeof(*cc));
+    Txn *t = cc ? stop_txn_for(victims, nv, 1, conflicts_stopped, cc) : NULL;
+    free(victims);
+    if (cc)
+        cc->roots = malloc(nroots * sizeof(Unit *));
+    if (!t || !cc || !cc->roots) {
+        if (t) txn_free(t);
+        if (cc) { free(cc->roots); free(cc); }
+        return -1;
+    }
+    memcpy(cc->roots, roots, nroots * sizeof(Unit *));
+    cc->nroots = nroots;
+    cc->done = done;
+    cc->userdata = userdata;
+    for (size_t i = 0; i < nroots; i++)
+        fprintf(stderr, "[job] Stopping conflicting units before starting %s\n", uname(roots[i]));
     txn_run(t);
     return 0;
 }
@@ -363,6 +600,10 @@ static Txn *stop_txn_for(Unit *const *targets, size_t ntargets, int with_depende
     free(dep_lists);
     free(dep_counts);
     return t;
+}
+
+static int job_stop_noresult(Unit *unit) {
+    return job_stop(unit, NULL, NULL);
 }
 
 int job_stop(Unit *unit, JobDone done, void *userdata) {

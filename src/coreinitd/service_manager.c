@@ -20,6 +20,7 @@
 #include "exec_seq.h"
 #include "dependency.h"
 #include "job.h"
+#include "condition.h"
 
 int parse_sec_to_int(const char *str, int *out);
 
@@ -84,39 +85,6 @@ static int parse_seconds_or_default(const char *value, size_t capacity, int fall
     return fallback;
 }
 
-static int list_contains_status(const UnitStringList *list, int code) {
-    if (!list)
-        return 0;
-
-    char needle[32];
-    snprintf(needle, sizeof(needle), "%d", code);
-
-    size_t count = list->count;
-    if (count > UNIT_LIST_MAX) {
-        fprintf(stderr, "[service_manager] Unit string list count %zu exceeds capacity %d; clamping scan\n",
-                count, UNIT_LIST_MAX);
-        count = UNIT_LIST_MAX;
-    }
-
-    for (size_t i = 0; i < count; i++) {
-        if (bounded_strlen(list->values[i], sizeof(list->values[i]), NULL) != 0) {
-            fprintf(stderr, "[service_manager] Ignoring unterminated status list entry at index %zu\n", i);
-            continue;
-        }
-
-        char buf[UNIT_VALUE_LEN];
-        snprintf(buf, sizeof(buf), "%s", list->values[i]);
-
-        char *saveptr = NULL;
-        for (char *tok = strtok_r(buf, " \t,", &saveptr); tok; tok = strtok_r(NULL, " \t,", &saveptr)) {
-            if (strcmp(tok, needle) == 0)
-                return 1;
-        }
-    }
-
-    return 0;
-}
-
 #define DEFAULT_START_TIMEOUT_SEC 90
 
 static int start_timeout_sec(const Unit *unit) {
@@ -135,6 +103,51 @@ static int exec_start_ignores_failure(const Unit *unit) {
     return prefix.ignore_failure;
 }
 
+static int signal_by_name(const char *tok) {
+    static const struct { const char *name; int sig; } table[] = {
+        {"HUP", SIGHUP}, {"INT", SIGINT}, {"QUIT", SIGQUIT}, {"ILL", SIGILL}, {"TRAP", SIGTRAP}, {"ABRT", SIGABRT},
+        {"BUS", SIGBUS}, {"FPE", SIGFPE}, {"KILL", SIGKILL}, {"USR1", SIGUSR1}, {"SEGV", SIGSEGV}, {"USR2", SIGUSR2},
+        {"PIPE", SIGPIPE}, {"ALRM", SIGALRM}, {"TERM", SIGTERM}, {"CHLD", SIGCHLD}, {"CONT", SIGCONT},
+        {"STOP", SIGSTOP}, {"TSTP", SIGTSTP}, {"TTIN", SIGTTIN}, {"TTOU", SIGTTOU},
+    };
+    if (strncasecmp(tok, "SIG", 3) == 0)
+        tok += 3;
+    for (size_t i = 0; i < sizeof(table) / sizeof(table[0]); i++)
+        if (strcasecmp(tok, table[i].name) == 0)
+            return table[i].sig;
+    return 0;
+}
+
+/* Does `status` (a wait status) match an exit-status list? Entries are exit codes (`3`), ranges
+ * (`1-5`) and signal names (`SIGTERM`, `TERM`). A bare number also matches a terminating signal of
+ * that number (older coreinitd behaviour). */
+static int status_in_list(const UnitStringList *list, int status) {
+    if (!list || (!WIFEXITED(status) && !WIFSIGNALED(status)))
+        return 0;
+    int code = WIFEXITED(status) ? WEXITSTATUS(status) : WTERMSIG(status);
+
+    for (size_t i = 0; i < list->count && i < UNIT_LIST_MAX; i++) {
+        char buf[UNIT_VALUE_LEN];
+        snprintf(buf, sizeof(buf), "%s", list->values[i]);
+        char *save = NULL;
+        for (char *tok = strtok_r(buf, " \t,", &save); tok; tok = strtok_r(NULL, " \t,", &save)) {
+            char *end;
+            long lo = strtol(tok, &end, 10);
+            if (end != tok && *end == '\0') {
+                if (lo == code)
+                    return 1;
+            } else if (end != tok && *end == '-') {
+                long hi = strtol(end + 1, &end, 10);
+                if (*end == '\0' && code >= lo && code <= hi)
+                    return 1;
+            } else if (WIFSIGNALED(status) && signal_by_name(tok) == WTERMSIG(status)) {
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
 static int status_is_success(const Unit *unit, int status) {
     if (!unit)
         return 0;
@@ -142,30 +155,16 @@ static int status_is_success(const Unit *unit, int status) {
     if (exec_start_ignores_failure(unit))
         return 1;
 
-    if (WIFEXITED(status)) {
-        int code = WEXITSTATUS(status);
-        return code == 0 || list_contains_status(&unit->success_exit_status, code);
-    }
-
-    if (WIFSIGNALED(status))
-        return list_contains_status(&unit->success_exit_status, WTERMSIG(status));
-
-    return 0;
+    if (WIFEXITED(status) && WEXITSTATUS(status) == 0)
+        return 1;
+    return status_in_list(&unit->success_exit_status, status);
 }
 
 static int status_forces_restart(const Unit *unit, int status) {
     if (!unit)
         return 0;
 
-    int code;
-    if (WIFEXITED(status))
-        code = WEXITSTATUS(status);
-    else if (WIFSIGNALED(status))
-        code = WTERMSIG(status);
-    else
-        return 0;
-
-    return list_contains_status(&unit->restart_force_exit_status, code);
+    return status_in_list(&unit->restart_force_exit_status, status);
 }
 
 static int restart_policy_allows(const Unit *unit, int status) {
@@ -181,6 +180,8 @@ static int restart_policy_allows(const Unit *unit, int status) {
 
     const char *policy = restart_len > 0 ? unit->restart : "no";
 
+    if (status_in_list(&unit->restart_prevent_exit_status, status))
+        return 0;                         /* RestartPreventExitStatus= beats everything below */
     if (status_forces_restart(unit, status))
         return 1;
 
@@ -198,6 +199,23 @@ static int restart_policy_allows(const Unit *unit, int status) {
     return 0;
 }
 
+static void (*exit_handler)(void) = NULL;
+
+void service_manager_set_exit_handler(void (*fn)(void)) {
+    exit_handler = fn;
+}
+
+static uint64_t monotonic_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000;
+}
+
+/*
+ * StartLimitBurst= starts are allowed within StartLimitIntervalSec= (default 10s once a burst is
+ * set; 0 disables the limit). Without StartLimitBurst= there is no limit. The start is recorded
+ * when allowed. StartLimitAction=exit shuts coreinitd down when the limit is hit.
+ */
 static int start_limit_allows(ServiceEntry *entry) {
     if (!entry || !entry->unit) {
         fprintf(stderr, "[service_manager] Cannot evaluate start limit for a NULL service entry\n");
@@ -207,13 +225,45 @@ static int start_limit_allows(ServiceEntry *entry) {
     int burst = entry->unit->start_limit_burst;
     if (burst <= 0)
         return 1;
+    if (burst > 64)
+        burst = 64;
 
-    if (entry->restart_count < burst)
-        return 1;
+    int interval = parse_seconds_or_default(entry->unit->start_limit_interval_sec,
+                                            sizeof(entry->unit->start_limit_interval_sec), 10);
+    if (interval <= 0 && entry->unit->start_limit_interval_sec[0] == '0')
+        return 1;                                 /* StartLimitIntervalSec=0: no limit */
 
-    fprintf(stderr, "[service_manager] Start limit hit for %s (StartLimitBurst=%d)\n",
-            unit_name_or_unknown(entry->unit), burst);
-    return 0;
+    uint64_t now = monotonic_ms();
+    uint64_t window = (uint64_t)interval * 1000;
+    int recent = 0, kept = 0;
+    for (int i = 0; i < entry->stamp_count; i++) {
+        if (now - entry->start_stamps[i] <= window) {
+            entry->start_stamps[kept++] = entry->start_stamps[i];
+            recent++;
+        }
+    }
+    entry->stamp_count = kept;
+
+    if (recent >= burst) {
+        fprintf(stderr, "[service_manager] Start limit hit for %s (StartLimitBurst=%d within %ds)\n",
+                unit_name_or_unknown(entry->unit), burst, interval);
+        const char *action = entry->unit->start_limit_action;
+        if (action[0] && strcasecmp(action, "none") != 0) {
+            if (strcasecmp(action, "exit") == 0 || strcasecmp(action, "exit-force") == 0) {
+                fprintf(stderr, "[service_manager] StartLimitAction=%s: shutting coreinitd down\n", action);
+                if (exit_handler)
+                    exit_handler();
+            } else {
+                fprintf(stderr, "[service_manager] StartLimitAction=%s is not supported (coreinitd is not PID 1); ignoring\n",
+                        action);
+            }
+        }
+        return 0;
+    }
+
+    if (entry->stamp_count < 64)
+        entry->start_stamps[entry->stamp_count++] = now;
+    return 1;
 }
 
 /*
@@ -404,6 +454,12 @@ static int on_kill_timer(sd_event_source *s, uint64_t usec, void *userdata) {
     pid_t pgid = entry->kill_pgid;
     if (pgid <= 0)
         return 0;
+    if (strcasecmp(entry->unit->send_sigkill, "no") == 0 || strcasecmp(entry->unit->send_sigkill, "false") == 0 ||
+        strcmp(entry->unit->send_sigkill, "0") == 0) {
+        fprintf(stderr, "[service_manager] %s did not exit after SIGTERM; SendSIGKILL=no, leaving it\n",
+                unit_name_or_unknown(entry->unit));
+        return 0;
+    }
     int process_only = strcasecmp(entry->unit->kill_mode, "process") == 0;
 
     if (process_only) {
@@ -751,8 +807,9 @@ static void forking_resolve(ServiceEntry *entry) {
 static void pre_done(void *ud, int failures);
 
 /* ExecCondition= exited 1-254: the start is skipped; the job still succeeds, the unit stays inactive. */
-static void condition_skipped(ServiceEntry *entry) {
-    fprintf(stderr, "[service_manager] Skipping %s: ExecCondition= not met\n", unit_name_or_unknown(entry->unit));
+static void condition_skipped(ServiceEntry *entry, const char *reason) {
+    snprintf(entry->skip_reason, sizeof(entry->skip_reason), "%s", reason);
+    fprintf(stderr, "[service_manager] Skipping %s: %s not met\n", unit_name_or_unknown(entry->unit), reason);
     cancel_seq(entry);
     cancel_source(&entry->start_timer);
     entry->phase = PHASE_NONE;
@@ -770,7 +827,7 @@ static void condition_done(void *ud, int failures) {
     entry->seq = NULL;
 
     if (failures == EXEC_SEQ_SKIPPED) {
-        condition_skipped(entry);
+        condition_skipped(entry, "ExecCondition=");
         return;
     }
     if (failures > 0) {
@@ -884,6 +941,20 @@ static int begin_start(ServiceEntry *entry) {
     entry->pid = -1;
     entry->pgid = -1;
 
+    entry->skip_reason[0] = '\0';
+
+    char why[UNIT_VALUE_LEN + 16];
+    if (!condition_list_holds(&unit->asserts, "Assert", why, sizeof(why))) {
+        fprintf(stderr, "[service_manager] Assertion failed for %s: %s\n", unit_name_or_unknown(unit), why);
+        entry->no_restart_once = 1;
+        start_failed(entry, SYNTHETIC_FAILURE, "assertion failed");
+        return 0;
+    }
+    if (!condition_list_holds(&unit->conditions, "Condition", why, sizeof(why))) {
+        condition_skipped(entry, why);
+        return 0;
+    }
+
     int timeout = start_timeout_sec(unit);
     if (service_kind(unit) == TYPE_ONESHOT && !unit->timeout_start_sec[0])
         timeout = 0;                           /* oneshot: no start timeout unless configured */
@@ -996,7 +1067,9 @@ static void finalize(ServiceEntry *entry) {
 
     /* Restart= applies to unexpected endings and failed starts, never to a requested stop. */
     (void)failed; (void)stopping;
-    if (!user_stop && entry->phase == PHASE_NONE && entry->state != SERVICE_ACTIVE &&
+    int allow_restart = !entry->no_restart_once;
+    entry->no_restart_once = 0;
+    if (allow_restart && !user_stop && entry->phase == PHASE_NONE && entry->state != SERVICE_ACTIVE &&
         !entry->restart_timer && restart_policy_allows(entry->unit, status))
         schedule_restart(entry);
 
@@ -1276,7 +1349,10 @@ int service_manager_state_text(const Unit *unit, char *buf, size_t len, int *act
             break;
         case SERVICE_INACTIVE:
         default:
-            snprintf(buf, len, "inactive (dead), %d restart(s)%s", restarts, last);
+            if (entry->skip_reason[0])
+                snprintf(buf, len, "inactive (dead), skipped: %s not met", entry->skip_reason);
+            else
+                snprintf(buf, len, "inactive (dead), %d restart(s)%s", restarts, last);
             break;
     }
 

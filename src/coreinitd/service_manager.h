@@ -2,6 +2,7 @@
 #define COREINITD_SERVICE_MANAGER_H
 
 #include <stddef.h>
+#include <stdint.h>
 #include <sys/types.h>
 #include "unit_loader.h"
 
@@ -40,6 +41,10 @@ typedef struct ServiceEntry {
     int pending_exit;         /* the main process exited while ExecStartPost= was still running */
     int pending_status;
     int start_failure;        /* the current teardown is the result of a failed start */
+    int no_restart_once;      /* the failure just recorded must not trigger Restart= (failed Assert=) */
+    char skip_reason[160];    /* why the last start was skipped (Condition*=, ExecCondition=) */
+    uint64_t start_stamps[64];  /* CLOCK_MONOTONIC ms of recent starts, for StartLimitIntervalSec= */
+    int stamp_count;
     char status_text[128];    /* STATUS= from sd_notify */
     int remain_exited;        /* active (exited): Type=oneshot with RemainAfterExit= */
     pid_t kill_pgid;          /* group the SIGKILL timer cleans up */
@@ -111,6 +116,9 @@ int service_manager_is_active(const Unit *unit);
  * Unused slots have an empty name. service_manager_units() returns the whole array. */
 void service_manager_set_registry(Unit *units, size_t loaded, size_t capacity);
 void service_manager_set_units(Unit *units, size_t count);
+
+/* Called by StartLimitAction=exit (main installs event_loop_request_shutdown). */
+void service_manager_set_exit_handler(void (*fn)(void));
 Unit *service_manager_units(size_t *count);
 
 /* Template instances (foo@bar.service from foo@.service). `name` may carry a directory and may

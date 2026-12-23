@@ -333,6 +333,14 @@ static int cmd_start_stop_restart(Reply *r, const char *verb, const char *name) 
         return 1;
     }
 
+    int is_start = strcmp(verb, "start") == 0, is_stop = strcmp(verb, "stop") == 0;
+    if ((!is_stop && u->refuse_manual_start) || (!is_start && u->refuse_manual_stop)) {
+        say(r, "%s: %s refuses manual %s (%s=yes)\n", verb, base_name(u->name),
+            (!is_stop && u->refuse_manual_start) ? "start" : "stop",
+            (!is_stop && u->refuse_manual_start) ? "RefuseManualStart" : "RefuseManualStop");
+        return 1;
+    }
+
     char state[160];
     int active = 0;
 

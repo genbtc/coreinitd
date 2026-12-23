@@ -95,6 +95,36 @@ static void parse_unit_verb(Unit *out, const char *key, const char *val) {
         out->start_limit_burst = atoi(val);
     else if (strcasecmp(key, "StartLimitIntervalSec") == 0)
         copy_value(out->start_limit_interval_sec, sizeof(out->start_limit_interval_sec), val);
+    else if (strcasecmp(key, "BindsTo") == 0) {
+        append_value(&out->binds_to, val);
+        append_value(&out->requires, val);      /* BindsTo= is a stronger Requires= */
+    }
+    else if (strcasecmp(key, "Requisite") == 0)
+        append_value(&out->requisite, val);
+    else if (strcasecmp(key, "Conflicts") == 0)
+        append_value(&out->conflicts, val);
+    else if (strcasecmp(key, "OnFailure") == 0)
+        append_value(&out->on_failure, val);
+    else if (strcasecmp(key, "StopWhenUnneeded") == 0)
+        out->stop_when_unneeded = parse_bool(val);
+    else if (strcasecmp(key, "RefuseManualStart") == 0)
+        out->refuse_manual_start = parse_bool(val);
+    else if (strcasecmp(key, "RefuseManualStop") == 0)
+        out->refuse_manual_stop = parse_bool(val);
+    else if (strcasecmp(key, "JobTimeoutSec") == 0)
+        copy_value(out->job_timeout_sec, sizeof(out->job_timeout_sec), val);
+    else if (strcasecmp(key, "StartLimitAction") == 0)
+        copy_value(out->start_limit_action, sizeof(out->start_limit_action), val);
+    else if (strncasecmp(key, "Condition", 9) == 0 && key[9]) {
+        char entry[UNIT_VALUE_LEN];
+        snprintf(entry, sizeof(entry), "%s=%s", key + 9, val);
+        append_value(&out->conditions, entry);
+    }
+    else if (strncasecmp(key, "Assert", 6) == 0 && key[6]) {
+        char entry[UNIT_VALUE_LEN];
+        snprintf(entry, sizeof(entry), "%s=%s", key + 6, val);
+        append_value(&out->asserts, entry);
+    }
 }
 
 static const char *const unit_directory_kinds[5] = {
@@ -206,6 +236,10 @@ static void parse_service_verb(Unit *out, const char *key, const char *val) {
         copy_value(out->slice, sizeof(out->slice), val);
     else if (strcasecmp(key, "Socket") == 0)
         copy_value(out->socket_unit, sizeof(out->socket_unit), val);
+    else if (strcasecmp(key, "RestartPreventExitStatus") == 0)
+        append_value(&out->restart_prevent_exit_status, val);
+    else if (strcasecmp(key, "SendSIGKILL") == 0)
+        copy_value(out->send_sigkill, sizeof(out->send_sigkill), val);
     else if (strcasecmp(key, "SuccessExitStatus") == 0)
         append_value(&out->success_exit_status, val);
     else if (strcasecmp(key, "SystemCallArchitectures") == 0)

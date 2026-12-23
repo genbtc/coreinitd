@@ -1,5 +1,5 @@
 project('coreinitd', 'c',
-  version : '0.28',
+  version : '0.29',
   default_options : ['warning_level=2', 'c_std=gnu11'])
 
 # Single source of truth for the version printed by `coreinitd --version`.
@@ -29,6 +29,7 @@ coreinitd_src = files(
   'src/coreinitd/service_manager.c',
   'src/coreinitd/dependency.c',
   'src/coreinitd/spawn_env.c',
+  'src/coreinitd/condition.c',
   'src/coreinitd/exec_hooks.c',
   'src/coreinitd/exec_seq.c',
   'src/coreinitd/job.c',
@@ -85,6 +86,7 @@ service_manager_safety_test = executable('test-service-manager-safety',
   'src/coreinitd/service_manager.c',
   'src/coreinitd/dependency.c',
   'src/coreinitd/spawn_env.c',
+  'src/coreinitd/condition.c',
   'src/coreinitd/exec_hooks.c',
   'src/coreinitd/exec_seq.c',
   'src/coreinitd/job.c',
@@ -98,6 +100,7 @@ test('service-manager-safety', service_manager_safety_test)
 spawn_env_test = executable('test-spawn-env',
   'tests/test-spawn-env.c',
   'src/coreinitd/spawn_env.c',
+  'src/coreinitd/condition.c',
   include_directories: include_directories('src/coreinitd'))
 
 test('spawn-env', spawn_env_test)
@@ -148,6 +151,7 @@ exec_hooks_test = executable('test-exec-hooks',
   'tests/test-exec-hooks.c',
   'src/coreinitd/exec_hooks.c',
   'src/coreinitd/spawn_env.c',
+  'src/coreinitd/condition.c',
   include_directories: include_directories('src/coreinitd'))
 
 test('exec-hooks', exec_hooks_test)
@@ -172,6 +176,7 @@ control_test = executable('test-control',
   'src/coreinitd/service_manager.c',
   'src/coreinitd/dependency.c',
   'src/coreinitd/spawn_env.c',
+  'src/coreinitd/condition.c',
   'src/coreinitd/exec_hooks.c',
   'src/coreinitd/exec_seq.c',
   'src/coreinitd/job.c',
@@ -279,4 +284,11 @@ test('launch-env',
   env: {'COREINITD_BIN': coreinitd.full_path()},
   workdir: meson.project_source_root(),
   timeout: 60,
+  depends: coreinitd)
+
+test('dependencies-failure',
+  find_program('tests/test-dependencies-failure.sh'),
+  env: {'COREINITD_BIN': coreinitd.full_path()},
+  workdir: meson.project_source_root(),
+  timeout: 90,
   depends: coreinitd)
