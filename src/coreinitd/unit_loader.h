@@ -121,6 +121,16 @@ typedef struct {
     char file_descriptor_name[64];
     char service[128];
     char socket_mode[16];
+    /* Every Listen*= value in file order, tagged with its kind: "S:" stream, "D:" datagram,
+     * "Q:" sequential packet, "F:" FIFO, "N:" netlink. listen_stream above holds the last ListenStream=. */
+    UnitStringList listens;
+    int backlog;                    /* Backlog= (0 = SOMAXCONN) */
+    int keep_alive, no_delay, reuse_port, free_bind, transparent, pass_credentials;
+    char bind_ipv6_only[16];        /* BindIPv6Only= default|both|ipv6-only */
+    char socket_user[64], socket_group[64];
+    int remove_on_stop;             /* RemoveOnStop=: remove FIFOs and Symlinks= when stopped */
+    UnitStringList symlinks;        /* Symlinks=: extra names for the first path based listener */
+    int max_connections_per_source; /* MaxConnectionsPerSource= (Accept=yes); 0 = no limit */
 
     // For Timer units
     char on_boot_sec[32];

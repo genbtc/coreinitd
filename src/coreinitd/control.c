@@ -203,7 +203,8 @@ static void unit_state_text(const Unit *u, char *buf, size_t len, int *active) {
     } else if (u->type == UNIT_SOCKET) {
         if (socket_activation_is_listening(u)) {
             *active = 1;
-            snprintf(buf, len, "active (listening) on %s", u->listen_stream);
+            const char *addr = socket_activation_first_address(u);
+            snprintf(buf, len, "active (listening) on %s", addr ? addr : u->listen_stream);
         } else {
             snprintf(buf, len, "inactive (not listening)");
         }

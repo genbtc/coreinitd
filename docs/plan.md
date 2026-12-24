@@ -9,7 +9,7 @@ one or a few reviewable PRs, each with tests and a version bump.
 normal and ASan/UBSan suites are clean; coreinitd has run as the author's real `--user` session for a few
 weeks with daily services (gpg-agent, a socket service, a timer).
 
-## Done (0.1 - 0.29)
+## Done (0.1 - 0.30)
 
 - Unit loading (continuation lines, bounded reads, drop-ins), `Environment=`, `%` specifiers, `systemctl set-environment` handled in-daemon.
 - Control socket: start/stop/restart/reload/status/set-environment with deferred replies; graceful shutdown.
@@ -22,12 +22,9 @@ weeks with daily services (gpg-agent, a socket service, a timer).
 - Stdio: `StandardInput/Output/Error=` (`null`, `socket`, `file:`, `append:`, `truncate:`).
 - Launch context (0.28): `User=`, `Group=`, `SupplementaryGroups=`, `WorkingDirectory=`, `RootDirectory=`, `EnvironmentFile=`, `UMask=`, `Nice=`, `OOMScoreAdjust=`, `LimitNOFILE/CORE/NPROC=`, `Runtime/State/Cache/Logs/ConfigurationDirectory=` with modes and `RuntimeDirectoryPreserve=`.
 - Dependencies and failure handling (0.29): `BindsTo=`, `Requisite=`, `Conflicts=`, `OnFailure=`, `StopWhenUnneeded=`, `RefuseManualStart/Stop=`, `JobTimeoutSec=`, `StartLimitAction=`, `Condition*=`/`Assert*=` (see `condition.c`), a sliding `StartLimitIntervalSec=` window, `RestartPreventExitStatus=`, `SendSIGKILL=`, `SuccessExitStatus=` ranges and signal names.
+- Timers (0.30): `OnCalendar=` (`calendar.c`), `OnActiveSec=`, `OnStartupSec=`, `OnUnitInactiveSec=`, `Persistent=`, `AccuracySec=`, `RandomizedDelaySec=`, `RemainAfterElapse=`.
+- Sockets (0.30): `ListenDatagram=`, `ListenSequentialPacket=`, `ListenFIFO=`, `ListenNetlink=`, IPv6 and bare ports, several listeners per unit, `SocketMode=`, `SocketUser=/SocketGroup=`, `RemoveOnStop=`, `Symlinks=`, `Backlog=`, `KeepAlive=`, `NoDelay=`, `ReusePort=`, `FreeBind=`, `Transparent=`, `PassCredentials=`, `BindIPv6Only=`, `MaxConnectionsPerSource=`.
 - Timers (`OnBootSec=`, `OnUnitActiveSec=`, ...) in the main event loop.
-
-## 0.30 - timers and sockets
-
-- Timers: `OnCalendar=` (calendar expressions), `OnActiveSec=`, `OnStartupSec=`, `OnUnitInactiveSec=`, `Persistent=`, `AccuracySec=`, `RandomizedDelaySec=`, `RemainAfterElapse=`.
-- Sockets: `ListenDatagram=`, `ListenSequentialPacket=`, `ListenFIFO=`, `ListenNetlink=`, `SocketUser=/SocketGroup=`, `RemoveOnStop=`, `Symlinks=`, `Backlog=`, `KeepAlive=`, `NoDelay=`, `ReusePort=`, `FreeBind=`, `Transparent=`, `PassCredentials=`, `MaxConnectionsPerSource=`, socket `ExecStartPost=`.
 
 ## 0.31 - logging, tracking, sandboxing
 

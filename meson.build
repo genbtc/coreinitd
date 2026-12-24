@@ -1,5 +1,5 @@
 project('coreinitd', 'c',
-  version : '0.29',
+  version : '0.30',
   default_options : ['warning_level=2', 'c_std=gnu11'])
 
 # Single source of truth for the version printed by `coreinitd --version`.
@@ -306,4 +306,11 @@ test('timers',
   env: {'COREINITD_BIN': coreinitd.full_path()},
   workdir: meson.project_source_root(),
   timeout: 60,
+  depends: coreinitd)
+
+test('sockets',
+  find_program('tests/test-sockets.sh'),
+  env: {'COREINITD_BIN': coreinitd.full_path()},
+  workdir: meson.project_source_root(),
+  timeout: 90,
   depends: coreinitd)
