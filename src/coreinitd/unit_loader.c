@@ -225,6 +225,41 @@ static void parse_service_verb(Unit *out, const char *key, const char *val) {
         out->no_new_privileges = parse_bool(val);
         out->no_new_privileges_set = 1;
     }
+    else if (strcasecmp(key, "PrivateTmp") == 0)
+        out->private_tmp = parse_bool(val);
+    else if (strcasecmp(key, "PrivateDevices") == 0)
+        out->private_devices = parse_bool(val);
+    else if (strcasecmp(key, "PrivateNetwork") == 0)
+        out->private_network = parse_bool(val);
+    else if (strcasecmp(key, "ProtectKernelTunables") == 0)
+        out->protect_kernel_tunables = parse_bool(val);
+    else if (strcasecmp(key, "ProtectControlGroups") == 0)
+        out->protect_control_groups = parse_bool(val);
+    else if (strcasecmp(key, "ProtectSystem") == 0)
+        copy_value(out->protect_system, sizeof(out->protect_system), val);
+    else if (strcasecmp(key, "ProtectHome") == 0)
+        copy_value(out->protect_home, sizeof(out->protect_home), val);
+    else if (strcasecmp(key, "ReadWritePaths") == 0 || strcasecmp(key, "ReadOnlyPaths") == 0 ||
+             strcasecmp(key, "InaccessiblePaths") == 0) {
+        UnitStringList *l = strcasecmp(key, "ReadWritePaths") == 0 ? &out->read_write_paths
+                          : strcasecmp(key, "ReadOnlyPaths") == 0 ? &out->read_only_paths
+                          : &out->inaccessible_paths;
+        if (!*val)
+            l->count = 0;
+        char tmp[UNIT_VALUE_LEN];
+        copy_value(tmp, sizeof(tmp), val);
+        for (char *save, *w = strtok_r(tmp, " \t", &save); w; w = strtok_r(NULL, " \t", &save))
+            append_value(l, w);
+    }
+    else if (strcasecmp(key, "CapabilityBoundingSet") == 0) {
+        out->capability_bounding_set_assigned = 1;
+        if (!*val)
+            out->capability_bounding_set.count = 0;     /* an empty assignment: no capabilities at all */
+        char tmp[UNIT_VALUE_LEN];
+        copy_value(tmp, sizeof(tmp), val);
+        for (char *save, *w = strtok_r(tmp, " \t", &save); w; w = strtok_r(NULL, " \t", &save))
+            append_value(&out->capability_bounding_set, w);
+    }
     else if (strcasecmp(key, "Restart") == 0)
         copy_value(out->restart, sizeof(out->restart), val);
     else if (strcasecmp(key, "RestartForceExitStatus") == 0)

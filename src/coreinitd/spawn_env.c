@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "spawn_env.h"
+#include "sandbox.h"
 #include <ctype.h>
 #include <strings.h>
 #include <pwd.h>
@@ -850,6 +851,10 @@ int apply_unit_exec_context(const Unit *unit, unsigned flags) {
             return -1;
         }
     }
+
+    /* sandboxing: namespaces and mounts, the capability bounding set; both need the privileges we still have */
+    if (!privileged && (sandbox_apply_namespaces(unit) < 0 || sandbox_apply_privileges(unit) < 0))
+        return -1;
 
     /* drop privileges: groups, then gid, then uid */
     if (change_user || change_group || (!privileged && id.set_groups)) {

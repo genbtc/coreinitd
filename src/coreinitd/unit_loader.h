@@ -110,6 +110,14 @@ typedef struct {
     int memory_deny_write_execute_set;
     int no_new_privileges;
     int no_new_privileges_set;
+    /* sandboxing (sandbox.c) */
+    int private_tmp, private_devices, private_network;
+    int protect_kernel_tunables, protect_control_groups;
+    char protect_system[16];        /* no|yes|full|strict */
+    char protect_home[16];          /* no|yes|read-only|tmpfs */
+    UnitStringList read_write_paths, read_only_paths, inaccessible_paths;
+    UnitStringList capability_bounding_set;
+    int capability_bounding_set_assigned;
     char system_call_architectures[64];
 
     // For Socket units
