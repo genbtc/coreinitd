@@ -1,17 +1,58 @@
 // timerd.c — Timer unit scheduling and service activation
 // Integrated into the main sd-event loop (not a separate daemon)
+//
+// A timer has a list of triggers: OnCalendar= (wall clock), OnActiveSec= (after the timer started),
+// OnBootSec=/OnStartupSec= (after coreinitd started; coreinitd is not necessarily the init system, so
+// "boot" means "this manager"), OnUnitActiveSec=/OnUnitInactiveSec= (after the triggered service last
+// became active/inactive, or after the timer started if it never ran). The next elapse is the earliest
+// of them; when it passes the service is started and the next one is computed.
+#define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
 #include <inttypes.h>
 #include <time.h>
+#include <unistd.h>
+#include <sys/stat.h>
 #include "timerd.h"
+#include "calendar.h"
 #include "service_manager.h"
 #include "job.h"
 
-#define USEC_PER_SEC 1000000
+#define USEC_PER_SEC 1000000ULL
 #define MAX_TIMERS 64
+#define MAX_ENTRIES 32
+#define RESYNC_USEC (3600ULL * USEC_PER_SEC)   /* re-evaluate calendar timers at least hourly (clock changes) */
+
+typedef enum { E_ACTIVE, E_BOOT, E_STARTUP, E_UNIT_ACTIVE, E_UNIT_INACTIVE, E_CALENDAR } EntryKind;
+
+typedef struct {
+    EntryKind kind;
+    uint64_t usec;              /* relative triggers */
+    CalendarSpec cal;           /* E_CALENDAR */
+    int done;                   /* one-shot relative trigger already elapsed */
+} Entry;
+
+typedef struct {
+    Unit *timer_unit;
+    Unit *service;
+    Entry entries[MAX_ENTRIES];
+    int n;
+    uint64_t start_mono;        /* when the timer was started (monotonic usec) */
+    uint64_t last_active;       /* the service last became active (monotonic usec), 0 = never */
+    uint64_t last_inactive;     /* ... inactive */
+    uint64_t last_trigger_mono; /* when this timer last fired, 0 = never */
+    time_t last_trigger_real;   /* ... wall clock seconds */
+    time_t armed_real;          /* wall clock target of the armed calendar entry, 0 = none */
+    int catchup_pending;        /* Persistent=: a calendar elapse was missed while we were down */
+    int resync_only;            /* the armed wake-up is just a clock re-evaluation */
+    int persistent;
+    uint64_t accuracy_usec;
+    uint64_t random_delay_usec;
+    int fixed_random_delay;
+    sd_event_source *source;
+} TimerContext;
 
 static Unit *all_units = NULL;
 static size_t unit_total = 0;
@@ -21,33 +62,39 @@ static const char *unit_basename(const char *name) {
     return slash ? slash + 1 : name;
 }
 
-// Track all timer sources for cleanup
-static sd_event_source *timer_sources[MAX_TIMERS];
 static TimerContext *timer_contexts[MAX_TIMERS];
 static size_t timer_count_total = 0;
 static int exit_after_fires = 0;
 static int observed_fires = 0;
+static int observer_installed = 0;
 
 void timerd_exit_after_fires(int fires) {
     exit_after_fires = fires > 0 ? fires : 0;
     observed_fires = 0;
 }
 
+static uint64_t mono_usec(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * USEC_PER_SEC + (uint64_t)ts.tv_nsec / 1000;
+}
+
+static uint64_t real_usec(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return (uint64_t)ts.tv_sec * USEC_PER_SEC + (uint64_t)ts.tv_nsec / 1000;
+}
+
 /**
  * find_service_for_timer() - Locate the service unit triggered by a timer
- * @timer_unit: The .timer unit to look up a service for
- * @units: Array of all loaded units
- * @count: Number of units
  *
- * Tries explicit Unit= first, then falls back to implicit basename matching.
- * For "foo.timer", looks for "foo.service".
- * Returns pointer to matching service unit, or NULL if not found.
+ * Tries explicit Unit= first, then falls back to implicit basename matching:
+ * for "foo.timer", looks for "foo.service".
  */
 static Unit *find_service_for_timer(Unit *timer_unit, Unit *units, size_t count) {
     if (!timer_unit) return NULL;
 
-    // Try explicit Unit= reference first. Unit names are stored as paths, so
-    // compare against both the full stored name and its basename.
+    // Unit names are stored as paths, so compare against both the full name and its basename.
     if (strlen(timer_unit->timer_unit) > 0) {
         fprintf(stderr, "[timerd] Looking for explicit timer target Unit=%s for %s\n",
                 timer_unit->timer_unit, timer_unit->name);
@@ -64,7 +111,6 @@ static Unit *find_service_for_timer(Unit *timer_unit, Unit *units, size_t count)
         }
     }
 
-    // Fall back to implicit basename matching: "foo.timer" -> "foo.service"
     char expected[128];
     snprintf(expected, sizeof(expected), "%s", unit_basename(timer_unit->name));
 
@@ -87,77 +133,261 @@ static Unit *find_service_for_timer(Unit *timer_unit, Unit *units, size_t count)
     return NULL;
 }
 
-/**
- * on_timer_event() - sd_event callback when a timer expires
- * @s: The sd_event_source that fired
- * @usec: Current monotonic time in microseconds
- * @userdata: TimerContext pointer (cast from void*)
- *
- * Called when a timer fires. Triggers the associated service and,
- * if OnUnitActiveSec is set, reschedules the timer for the next interval.
- * Returns 0 to keep the timer active (for recurrent timers), or exits callback.
- */
+/* ---- Persistent= stamp files ------------------------------------------------------------------ */
+
+static int stamp_path(const TimerContext *ctx, char *out, size_t len) {
+    const char *prefix = getenv("COREINITD_DIR_PREFIX");
+    char base[512];
+    if (prefix && *prefix)
+        snprintf(base, sizeof(base), "%s/var/lib", prefix);
+    else if (geteuid() == 0)
+        snprintf(base, sizeof(base), "/var/lib");
+    else {
+        const char *x = getenv("XDG_STATE_HOME"), *home = getenv("HOME");
+        if (x && *x)
+            snprintf(base, sizeof(base), "%s", x);
+        else if (home && *home)
+            snprintf(base, sizeof(base), "%s/.local/state", home);
+        else
+            return -1;
+    }
+    return snprintf(out, len, "%s/coreinitd/timers/%s.stamp", base, unit_basename(ctx->timer_unit->name)) < (int)len ? 0 : -1;
+}
+
+static void stamp_write(const TimerContext *ctx, time_t when) {
+    char path[640], tmp[660];
+    if (stamp_path(ctx, path, sizeof(path)) < 0)
+        return;
+    for (char *p = path + 1; (p = strchr(p, '/')); *p++ = '/') {
+        *p = '\0';
+        mkdir(path, 0755);
+        *p = '/';
+    }
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    FILE *f = fopen(tmp, "w");
+    if (!f) {
+        fprintf(stderr, "[timerd] Cannot write %s: %s\n", tmp, strerror(errno));
+        return;
+    }
+    fprintf(f, "%lld\n", (long long)when);
+    if (fclose(f) != 0 || rename(tmp, path) != 0)
+        fprintf(stderr, "[timerd] Cannot save %s: %s\n", path, strerror(errno));
+}
+
+static int stamp_read(const TimerContext *ctx, time_t *when) {
+    char path[640];
+    if (stamp_path(ctx, path, sizeof(path)) < 0)
+        return -1;
+    FILE *f = fopen(path, "r");
+    if (!f)
+        return -1;
+    long long v = 0;
+    int ok = fscanf(f, "%lld", &v) == 1 && v > 0;
+    fclose(f);
+    if (!ok)
+        return -1;
+    *when = (time_t)v;
+    return 0;
+}
+
+/* ---- scheduling ------------------------------------------------------------------------------- */
+
+/* The next elapse in monotonic usec, UINT64_MAX if nothing is left. */
+static uint64_t next_elapse(TimerContext *ctx, uint64_t now_m, uint64_t now_r_usec, int *is_calendar) {
+    uint64_t best = UINT64_MAX;
+    time_t now_s = (time_t)(now_r_usec / USEC_PER_SEC);
+    ctx->armed_real = 0;
+    *is_calendar = 0;
+
+    for (int i = 0; i < ctx->n; i++) {
+        Entry *e = &ctx->entries[i];
+        uint64_t elapse;
+
+        switch (e->kind) {
+        case E_ACTIVE:
+        case E_BOOT:
+        case E_STARTUP:
+            if (e->done)
+                continue;
+            elapse = ctx->start_mono + e->usec;
+            break;
+        case E_UNIT_ACTIVE:
+            elapse = (ctx->last_active ? ctx->last_active : ctx->start_mono) + e->usec;
+            if (ctx->last_trigger_mono && elapse <= ctx->last_trigger_mono)
+                continue;
+            break;
+        case E_UNIT_INACTIVE:
+            if (ctx->last_inactive)
+                elapse = ctx->last_inactive + e->usec;
+            else if (!ctx->last_active)
+                elapse = ctx->start_mono + e->usec;     /* never ran: count from the timer start */
+            else
+                continue;                               /* running now: wait until it stops */
+            if (ctx->last_trigger_mono && elapse <= ctx->last_trigger_mono)
+                continue;
+            break;
+        case E_CALENDAR: {
+            time_t after = ctx->last_trigger_real;
+            if (!ctx->catchup_pending && after < now_s)
+                after = now_s;
+            time_t next;
+            if (calendar_next(&e->cal, after, &next) < 0)
+                continue;
+            uint64_t target_r = (uint64_t)next * USEC_PER_SEC;
+            elapse = target_r > now_r_usec ? now_m + (target_r - now_r_usec) : now_m;
+            if (elapse < best) {
+                ctx->armed_real = next;
+                *is_calendar = 1;
+            }
+            break;
+        }
+        default:
+            continue;
+        }
+        if (elapse < best) {
+            best = elapse;
+            if (e->kind != E_CALENDAR)
+                *is_calendar = 0;
+        }
+    }
+    return best;
+}
+
+static int on_timer_event(sd_event_source *s, uint64_t usec, void *userdata);
+
+static void arm(TimerContext *ctx) {
+    uint64_t now_m = mono_usec(), now_r = real_usec();
+    int is_cal;
+    uint64_t when = next_elapse(ctx, now_m, now_r, &is_cal);
+
+    ctx->resync_only = 0;
+    if (when == UINT64_MAX) {
+        if (ctx->source)
+            sd_event_source_set_enabled(ctx->source, SD_EVENT_OFF);
+        return;
+    }
+    if (ctx->random_delay_usec) {
+        uint64_t r = ctx->fixed_random_delay ? (uint64_t)(unsigned char)unit_basename(ctx->timer_unit->name)[0] * 7919u
+                                             : (uint64_t)random();
+        when += r % (ctx->random_delay_usec + 1);
+    }
+    if (when < now_m)
+        when = now_m;
+    if (is_cal && when - now_m > RESYNC_USEC) {
+        when = now_m + RESYNC_USEC;
+        ctx->resync_only = 1;
+    }
+    if (ctx->source) {
+        sd_event_source_set_time(ctx->source, when);
+        sd_event_source_set_time_accuracy(ctx->source, ctx->accuracy_usec);
+        sd_event_source_set_enabled(ctx->source, SD_EVENT_ONESHOT);
+    }
+    fprintf(stderr, "[timerd] Rescheduled %s for %" PRIu64 " usec from now\n",
+            ctx->timer_unit->name, when - now_m);
+}
+
 static int on_timer_event(sd_event_source *s, uint64_t usec, void *userdata) {
     (void)usec;
-    TimerContext *ctx = (TimerContext *)userdata;
+    TimerContext *ctx = userdata;
     Unit *timer_unit = ctx->timer_unit;
+    uint64_t now_m = mono_usec(), now_r = real_usec();
+
+    if (ctx->resync_only) {                 /* only a periodic look at the wall clock */
+        arm(ctx);
+        return 0;
+    }
 
     observed_fires++;
     fprintf(stderr, "[timerd] Timer fired: %s (fire %d)\n", timer_unit->name, observed_fires);
 
-    // Find and trigger associated service
-    Unit *service = find_service_for_timer(timer_unit, all_units, unit_total);
-    if (service) {
+    for (int i = 0; i < ctx->n; i++) {
+        Entry *e = &ctx->entries[i];
+        if ((e->kind == E_ACTIVE || e->kind == E_BOOT || e->kind == E_STARTUP) &&
+            ctx->start_mono + e->usec <= now_m)
+            e->done = 1;
+    }
+    ctx->last_trigger_mono = now_m;
+    ctx->last_trigger_real = (time_t)(now_r / USEC_PER_SEC);
+    if (ctx->armed_real > ctx->last_trigger_real)
+        ctx->last_trigger_real = ctx->armed_real;
+    ctx->catchup_pending = 0;
+    if (ctx->persistent)
+        stamp_write(ctx, ctx->last_trigger_real);
+
+    if (!ctx->service)
+        ctx->service = find_service_for_timer(timer_unit, all_units, unit_total);
+    if (ctx->service) {
         fprintf(stderr, "[timerd] Triggering service %s from timer %s\n",
-                service->name, timer_unit->name);
-        job_start(&service, 1, NULL, NULL);
-        ctx->fired_once = 1;
+                ctx->service->name, timer_unit->name);
+        job_start(&ctx->service, 1, NULL, NULL);
     } else {
         fprintf(stderr, "[timerd] Warning: No matching service found for timer %s\n",
                 timer_unit->name);
     }
 
-    // Handle recurrence with OnUnitActiveSec
-    if (ctx->has_active && ctx->active_sec > 0) {
-        uint64_t now;
-        int r = sd_event_now(sd_event_source_get_event(s), CLOCK_MONOTONIC, &now);
-        if (r < 0) {
-            fprintf(stderr, "[timerd] Failed to get current time: %s\n", strerror(-r));
-            return -1;
-        }
+    arm(ctx);
+    if (ctx->source && sd_event_source_get_enabled(ctx->source, NULL) <= 0)
+        fprintf(stderr, "[timerd] Timer %s will not recur (nothing left to elapse)\n", timer_unit->name);
 
-        uint64_t next_time = now + (uint64_t)ctx->active_sec * USEC_PER_SEC;
-        r = sd_event_source_set_time(s, next_time);
-        if (r < 0) {
-            fprintf(stderr, "[timerd] Failed to reschedule timer %s: %s\n",
-                    timer_unit->name, strerror(-r));
-            return -1;
-        }
-
-        r = sd_event_source_set_enabled(s, SD_EVENT_ONESHOT);
-        if (r < 0) {
-            fprintf(stderr, "[timerd] Failed to re-enable timer %s: %s\n",
-                    timer_unit->name, strerror(-r));
-            return -1;
-        }
-
-        fprintf(stderr, "[timerd] Rescheduled %s for %" PRIu64 " usec from now\n",
-                timer_unit->name, next_time - now);
-        if (exit_after_fires > 0 && observed_fires >= exit_after_fires) {
-            fprintf(stderr, "[timerd] Observed %d timer fire(s), leaving event loop\n", observed_fires);
-            return sd_event_exit(sd_event_source_get_event(s), 0);
-        }
-        return 0;  // Keep timer active for next interval
-    }
-
-    // No recurrence via OnUnitActiveSec; timer runs once and stops
-    fprintf(stderr, "[timerd] Timer %s will not recur (no OnUnitActiveSec)\n",
-            timer_unit->name);
     if (exit_after_fires > 0 && observed_fires >= exit_after_fires) {
         fprintf(stderr, "[timerd] Observed %d timer fire(s), leaving event loop\n", observed_fires);
         return sd_event_exit(sd_event_source_get_event(s), 0);
     }
     return 0;
+}
+
+/* The triggered service changed state: OnUnitActiveSec=/OnUnitInactiveSec= count from there. */
+static void on_service_event(Unit *unit, ServiceEvent event, void *userdata) {
+    (void)userdata;
+    if (event == SERVICE_EVENT_START_FAILED)
+        return;
+    for (size_t i = 0; i < timer_count_total; i++) {
+        TimerContext *ctx = timer_contexts[i];
+        if (!ctx || ctx->service != unit)
+            continue;
+        int relevant = 0;
+        for (int k = 0; k < ctx->n; k++)
+            if (ctx->entries[k].kind == E_UNIT_ACTIVE || ctx->entries[k].kind == E_UNIT_INACTIVE)
+                relevant = 1;
+        if (!relevant)
+            continue;
+        if (event == SERVICE_EVENT_STARTED)
+            ctx->last_active = mono_usec();
+        else if (event == SERVICE_EVENT_STOPPED)
+            ctx->last_inactive = mono_usec();
+        arm(ctx);
+    }
+}
+
+static void add_relative(TimerContext *ctx, const UnitStringList *list, EntryKind kind, const char *key) {
+    for (size_t i = 0; i < list->count; i++) {
+        uint64_t usec;
+        if (parse_timespan_usec(list->values[i], &usec) < 0 || usec == UINT64_MAX) {
+            fprintf(stderr, "[timerd] %s: ignoring invalid %s=%s\n", ctx->timer_unit->name, key, list->values[i]);
+            continue;
+        }
+        if (ctx->n >= MAX_ENTRIES)
+            return;
+        ctx->entries[ctx->n++] = (Entry){ .kind = kind, .usec = usec };
+    }
+}
+
+static int load_entries(TimerContext *ctx, const Unit *u) {
+    add_relative(ctx, &u->on_active, E_ACTIVE, "OnActiveSec");
+    add_relative(ctx, &u->on_boot, E_BOOT, "OnBootSec");
+    add_relative(ctx, &u->on_startup, E_STARTUP, "OnStartupSec");
+    add_relative(ctx, &u->on_unit_active, E_UNIT_ACTIVE, "OnUnitActiveSec");
+    add_relative(ctx, &u->on_unit_inactive, E_UNIT_INACTIVE, "OnUnitInactiveSec");
+    for (size_t i = 0; i < u->on_calendar.count; i++) {
+        Entry e = { .kind = E_CALENDAR };
+        if (calendar_parse(u->on_calendar.values[i], &e.cal) < 0) {
+            fprintf(stderr, "[timerd] %s: ignoring invalid OnCalendar=%s\n", u->name, u->on_calendar.values[i]);
+            continue;
+        }
+        if (ctx->n < MAX_ENTRIES)
+            ctx->entries[ctx->n++] = e;
+    }
+    return ctx->n;
 }
 
 /**
@@ -172,95 +402,95 @@ int timerd_start(sd_event *event, Unit *units, size_t count) {
 
     all_units = units;
     unit_total = count;
+    srandom((unsigned)(getpid() ^ (unsigned)time(NULL)));
 
     int timer_count = 0;
+    uint64_t started = mono_usec();
 
     for (size_t i = 0; i < count; i++) {
         Unit *u = &units[i];
         if (u->type != UNIT_TIMER) continue;
-
-        // Parse timer intervals
-        int boot_sec = 0, active_sec = 0;
-        int boot_parse = parse_sec_to_int(u->on_boot_sec, &boot_sec);
-        int active_parse = parse_sec_to_int(u->on_active_sec, &active_sec);
-        int has_boot = (boot_parse == 0 && boot_sec > 0);
-        int has_active = (active_parse == 0 && active_sec > 0);
-
-        fprintf(stderr, "[timerd] Parsed %s: OnBootSec='%s' => %d sec (%s), "
-                        "OnUnitActiveSec='%s' => %d sec (%s), Unit='%s'\n",
-                u->name, u->on_boot_sec, boot_sec, has_boot ? "valid" : "inactive",
-                u->on_active_sec, active_sec, has_active ? "valid" : "inactive",
-                u->timer_unit);
-
-        if (!has_boot && !has_active) {
-            fprintf(stderr, "[timerd] Skipping %s (no valid OnBootSec or OnUnitActiveSec)\n",
-                    u->name);
+        if (timer_count_total >= MAX_TIMERS) {
+            fprintf(stderr, "[timerd] Too many timers; ignoring %s\n", u->name);
             continue;
         }
 
-        // Validate that the associated service exists
-        Unit *service = find_service_for_timer(u, units, count);
-        if (!service) {
-            fprintf(stderr, "[timerd] Warning: %s has no associated service unit\n", u->name);
-            // Still proceed; the service might be added later
-        }
-
-        // Create timer context (freed implicitly when event source is destroyed)
-        TimerContext *ctx = malloc(sizeof(TimerContext));
+        TimerContext *ctx = calloc(1, sizeof(*ctx));
         if (!ctx) {
             fprintf(stderr, "[timerd] Failed to allocate timer context\n");
             return -1;
         }
-
         ctx->timer_unit = u;
-        ctx->boot_sec = boot_sec;
-        ctx->active_sec = active_sec;
-        ctx->has_boot = has_boot;
-        ctx->has_active = has_active;
-        ctx->fired_once = 0;
+        ctx->start_mono = started;
+        ctx->persistent = u->persistent;
+        ctx->accuracy_usec = 100000;    /* systemd defaults to 1min; coreinitd keeps timers prompt */
+        ctx->fixed_random_delay = u->fixed_random_delay;
 
-        // Get current monotonic time
-        uint64_t now;
-        int r = sd_event_now(event, CLOCK_MONOTONIC, &now);
-        if (r < 0) {
-            fprintf(stderr, "[timerd] Failed to get current time: %s\n", strerror(-r));
-            free(ctx);
-            return -1;
+        uint64_t v;
+        if (u->accuracy_sec[0]) {
+            if (parse_timespan_usec(u->accuracy_sec, &v) == 0 && v > 0 && v != UINT64_MAX)
+                ctx->accuracy_usec = v;
+            else
+                fprintf(stderr, "[timerd] %s: ignoring invalid AccuracySec=%s\n", u->name, u->accuracy_sec);
         }
-
-        // Calculate trigger time
-        uint64_t trigger_time = now;
-        if (has_boot) {
-            trigger_time += (uint64_t)boot_sec * USEC_PER_SEC;
-            fprintf(stderr, "[timerd] Timer %s: OnBootSec=%d\n", u->name, boot_sec);
-        } else if (has_active) {
-            // No OnBootSec, but has OnUnitActiveSec: start first interval now
-            trigger_time += (uint64_t)active_sec * USEC_PER_SEC;
-            fprintf(stderr, "[timerd] Timer %s: OnUnitActiveSec=%d (no OnBootSec)\n",
-                    u->name, active_sec);
+        if (u->randomized_delay_sec[0]) {
+            if (parse_timespan_usec(u->randomized_delay_sec, &v) == 0 && v != UINT64_MAX)
+                ctx->random_delay_usec = v;
+            else
+                fprintf(stderr, "[timerd] %s: ignoring invalid RandomizedDelaySec=%s\n", u->name, u->randomized_delay_sec);
         }
+        if (u->wake_system)
+            fprintf(stderr, "[timerd] %s: WakeSystem= is not supported and is ignored\n", u->name);
 
-        // Register timer with sd_event
-        sd_event_source *source = NULL;
-        r = sd_event_add_time(event, &source, CLOCK_MONOTONIC, trigger_time,
-                              0, on_timer_event, ctx);
-        if (r < 0) {
-            fprintf(stderr, "[timerd] Failed to schedule timer %s: %s\n",
-                    u->name, strerror(-r));
+        if (load_entries(ctx, u) == 0) {
+            fprintf(stderr, "[timerd] Skipping %s (no valid On*Sec= or OnCalendar= trigger)\n", u->name);
             free(ctx);
             continue;
         }
 
-        // Track source and context for cleanup
-        if (timer_count_total < MAX_TIMERS) {
-            timer_sources[timer_count_total] = source;
-            timer_contexts[timer_count_total] = ctx;
-            timer_count_total++;
+        ctx->service = find_service_for_timer(u, units, count);
+        if (!ctx->service)
+            fprintf(stderr, "[timerd] Warning: %s has no associated service unit\n", u->name);
+
+        if (ctx->persistent) {
+            time_t stamp;
+            if (stamp_read(ctx, &stamp) == 0) {
+                ctx->last_trigger_real = stamp;
+                ctx->catchup_pending = 1;
+                /* only a catch-up if a calendar elapse fell between the stamp and now */
+                int missed = 0;
+                time_t now_s = (time_t)(real_usec() / USEC_PER_SEC);
+                for (int k = 0; k < ctx->n; k++) {
+                    time_t next;
+                    if (ctx->entries[k].kind == E_CALENDAR && calendar_next(&ctx->entries[k].cal, stamp, &next) == 0 &&
+                        next <= now_s)
+                        missed = 1;
+                }
+                if (!missed) {
+                    ctx->catchup_pending = 0;
+                    ctx->last_trigger_real = 0;
+                } else
+                    fprintf(stderr, "[timerd] %s: Persistent= catching up on a missed elapse\n", u->name);
+            }
         }
 
-        fprintf(stderr, "[timerd] Scheduled %s to trigger in %" PRIu64 " usec\n",
-                u->name, trigger_time - now);
+        int r = sd_event_add_time(event, &ctx->source, CLOCK_MONOTONIC, mono_usec() + RESYNC_USEC,
+                                  ctx->accuracy_usec, on_timer_event, ctx);
+        if (r < 0) {
+            fprintf(stderr, "[timerd] Failed to schedule timer %s: %s\n", u->name, strerror(-r));
+            free(ctx);
+            continue;
+        }
+        sd_event_source_set_enabled(ctx->source, SD_EVENT_OFF);
+
+        timer_contexts[timer_count_total++] = ctx;
+        arm(ctx);
         timer_count++;
+    }
+
+    if (timer_count_total > 0 && !observer_installed) {
+        service_manager_add_observer(on_service_event, NULL);
+        observer_installed = 1;
     }
 
     fprintf(stderr, "[timerd] Initialized %d timer unit(s)\n", timer_count);
@@ -269,12 +499,6 @@ int timerd_start(sd_event *event, Unit *units, size_t count) {
 
 /**
  * timerd_stop() - Unregister and clean up all active timers
- * @event: sd_event loop that timers were registered with
- *
- * Unrefs all timer sources from the event loop and frees all
- * associated TimerContext structures allocated during timerd_start().
- *
- * Returns 0 on success, negative errno on failure.
  */
 int timerd_stop(sd_event *event) {
     if (!event) {
@@ -290,14 +514,8 @@ int timerd_stop(sd_event *event) {
     fprintf(stderr, "[timerd] Stopping %zu timer(s)...\n", timer_count_total);
 
     for (size_t i = 0; i < timer_count_total; i++) {
-        if (timer_sources[i]) {
-            fprintf(stderr, "[timerd] Unregistering timer source %zu\n", i);
-            sd_event_source_unref(timer_sources[i]);
-            timer_sources[i] = NULL;
-        }
-
         if (timer_contexts[i]) {
-            fprintf(stderr, "[timerd] Freeing timer context %zu\n", i);
+            sd_event_source_unref(timer_contexts[i]->source);
             free(timer_contexts[i]);
             timer_contexts[i] = NULL;
         }

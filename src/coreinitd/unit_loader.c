@@ -1,6 +1,7 @@
 #include "unit_loader.h"
 #include "unit_verbs.h"
 #include <stdio.h>
+#include <stddef.h>
 #include <string.h>
 #include <strings.h>
 #include <stdlib.h>
@@ -260,6 +261,17 @@ static void parse_service_verb(Unit *out, const char *key, const char *val) {
     }
 }
 
+/* Listen*= values keep their order and kind; an empty assignment resets the list. */
+static void append_listen(Unit *out, char kind, const char *val) {
+    if (!*val) {
+        out->listens.count = 0;
+        return;
+    }
+    char tagged[UNIT_VALUE_LEN];
+    snprintf(tagged, sizeof(tagged), "%c:%s", kind, val);
+    append_value(&out->listens, tagged);
+}
+
 static void parse_socket_verb(Unit *out, const char *key, const char *val) {
     if (!out || !key || !val) return;
 
@@ -282,8 +294,57 @@ static void parse_socket_verb(Unit *out, const char *key, const char *val) {
     }
     else if (strcasecmp(key, "FileDescriptorName") == 0)
         copy_value(out->file_descriptor_name, sizeof(out->file_descriptor_name), val);
-    else if (strcasecmp(key, "ListenStream") == 0)
+    else if (strcasecmp(key, "ListenStream") == 0) {
         copy_value(out->listen_stream, sizeof(out->listen_stream), val);
+        append_listen(out, 'S', val);
+    }
+    else if (strcasecmp(key, "ListenDatagram") == 0)
+        append_listen(out, 'D', val);
+    else if (strcasecmp(key, "ListenSequentialPacket") == 0)
+        append_listen(out, 'Q', val);
+    else if (strcasecmp(key, "ListenFIFO") == 0)
+        append_listen(out, 'F', val);
+    else if (strcasecmp(key, "ListenNetlink") == 0)
+        append_listen(out, 'N', val);
+    else if (strcasecmp(key, "Backlog") == 0) {
+        char *end;
+        long v = strtol(val, &end, 10);
+        out->backlog = (*val && *end == '\0' && v > 0 && v < 1000000) ? (int)v : 0;
+    }
+    else if (strcasecmp(key, "MaxConnectionsPerSource") == 0) {
+        char *end;
+        long v = strtol(val, &end, 10);
+        out->max_connections_per_source = (*val && *end == '\0' && v > 0 && v < 100000) ? (int)v : 0;
+    }
+    else if (strcasecmp(key, "KeepAlive") == 0)
+        out->keep_alive = parse_bool(val);
+    else if (strcasecmp(key, "NoDelay") == 0)
+        out->no_delay = parse_bool(val);
+    else if (strcasecmp(key, "ReusePort") == 0)
+        out->reuse_port = parse_bool(val);
+    else if (strcasecmp(key, "FreeBind") == 0)
+        out->free_bind = parse_bool(val);
+    else if (strcasecmp(key, "Transparent") == 0)
+        out->transparent = parse_bool(val);
+    else if (strcasecmp(key, "PassCredentials") == 0)
+        out->pass_credentials = parse_bool(val);
+    else if (strcasecmp(key, "RemoveOnStop") == 0)
+        out->remove_on_stop = parse_bool(val);
+    else if (strcasecmp(key, "BindIPv6Only") == 0)
+        copy_value(out->bind_ipv6_only, sizeof(out->bind_ipv6_only), val);
+    else if (strcasecmp(key, "SocketUser") == 0)
+        copy_value(out->socket_user, sizeof(out->socket_user), val);
+    else if (strcasecmp(key, "SocketGroup") == 0)
+        copy_value(out->socket_group, sizeof(out->socket_group), val);
+    else if (strcasecmp(key, "Symlinks") == 0) {
+        /* space separated list of paths; an empty assignment resets it */
+        if (!*val)
+            out->symlinks.count = 0;
+        char tmp[UNIT_VALUE_LEN];
+        copy_value(tmp, sizeof(tmp), val);
+        for (char *save, *w = strtok_r(tmp, " \t", &save); w; w = strtok_r(NULL, " \t", &save))
+            append_value(&out->symlinks, w);
+    }
     else if (strcasecmp(key, "Service") == 0)
         copy_value(out->service, sizeof(out->service), val);
     else if (strcasecmp(key, "SocketMode") == 0)
@@ -312,10 +373,39 @@ int unit_add_dependency(Unit *unit, int strong, const char *name) {
 static void parse_timer_verb(Unit *out, const char *key, const char *val) {
     if (!out || !key || !val) return;
 
+    static const struct { const char *key; size_t off; } lists[] = {
+        { "OnCalendar", offsetof(Unit, on_calendar) }, { "OnActiveSec", offsetof(Unit, on_active) },
+        { "OnBootSec", offsetof(Unit, on_boot) }, { "OnStartupSec", offsetof(Unit, on_startup) },
+        { "OnUnitActiveSec", offsetof(Unit, on_unit_active) },
+        { "OnUnitInactiveSec", offsetof(Unit, on_unit_inactive) },
+    };
+    for (size_t i = 0; i < sizeof(lists) / sizeof(lists[0]); i++) {
+        if (strcasecmp(key, lists[i].key) != 0)
+            continue;
+        UnitStringList *l = (UnitStringList *)((char *)out + lists[i].off);
+        if (!*val)
+            l->count = 0;                    /* an empty assignment resets the list */
+        else
+            append_value(l, val);
+        break;
+    }
+
     if (strcasecmp(key, "OnBootSec") == 0)
         copy_value(out->on_boot_sec, sizeof(out->on_boot_sec), val);
     else if (strcasecmp(key, "OnUnitActiveSec") == 0)
         copy_value(out->on_active_sec, sizeof(out->on_active_sec), val);
+    else if (strcasecmp(key, "Persistent") == 0)
+        out->persistent = parse_bool(val);
+    else if (strcasecmp(key, "RemainAfterElapse") == 0)
+        out->remain_after_elapse_no = !parse_bool(val);
+    else if (strcasecmp(key, "WakeSystem") == 0)
+        out->wake_system = parse_bool(val);
+    else if (strcasecmp(key, "FixedRandomDelay") == 0)
+        out->fixed_random_delay = parse_bool(val);
+    else if (strcasecmp(key, "AccuracySec") == 0)
+        copy_value(out->accuracy_sec, sizeof(out->accuracy_sec), val);
+    else if (strcasecmp(key, "RandomizedDelaySec") == 0)
+        copy_value(out->randomized_delay_sec, sizeof(out->randomized_delay_sec), val);
     else if (strcasecmp(key, "Unit") == 0)
         copy_value(out->timer_unit, sizeof(out->timer_unit), val);
 }

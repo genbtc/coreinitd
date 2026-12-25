@@ -36,7 +36,7 @@ int main(void) {
     expect_class("After", UNIT_SECTION_UNIT, "After", VERB_CLASS_OK);
     expect_class("ExecStartPre", UNIT_SECTION_SERVICE, "ExecStartPre", VERB_CLASS_OK);
     expect_class("Type", UNIT_SECTION_SERVICE, "Type", VERB_CLASS_PARSED_ONLY);
-    expect_class("SocketMode", UNIT_SECTION_SOCKET, "SocketMode", VERB_CLASS_PARSED_ONLY);
+    expect_class("SocketMode", UNIT_SECTION_SOCKET, "SocketMode", VERB_CLASS_OK);
     expect_class("WantedBy", UNIT_SECTION_INSTALL, "WantedBy", VERB_CLASS_OK);
 
     /* Real systemd verbs not parsed yet, including prefix patterns. */
@@ -45,7 +45,7 @@ int main(void) {
     expect_class("EnvironmentFile", UNIT_SECTION_SERVICE, "EnvironmentFile", VERB_CLASS_OK);
     expect_class("RuntimeDirectoryMode", UNIT_SECTION_SERVICE, "RuntimeDirectoryMode", VERB_CLASS_OK);
     expect_class("ExecCondition", UNIT_SECTION_SERVICE, "ExecCondition", VERB_CLASS_OK);
-    expect_class("OnCalendar", UNIT_SECTION_TIMER, "OnCalendar", VERB_CLASS_UNIMPLEMENTED);
+    expect_class("OnCalendar", UNIT_SECTION_TIMER, "OnCalendar", VERB_CLASS_OK);
     expect_class("Condition prefix", UNIT_SECTION_UNIT, "ConditionPathExists", VERB_CLASS_OK);
     expect_class("Assert prefix", UNIT_SECTION_UNIT, "AssertFileNotEmpty", VERB_CLASS_OK);
 

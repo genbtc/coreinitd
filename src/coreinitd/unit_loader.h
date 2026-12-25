@@ -121,11 +121,28 @@ typedef struct {
     char file_descriptor_name[64];
     char service[128];
     char socket_mode[16];
+    /* Every Listen*= value in file order, tagged with its kind: "S:" stream, "D:" datagram,
+     * "Q:" sequential packet, "F:" FIFO, "N:" netlink. listen_stream above holds the last ListenStream=. */
+    UnitStringList listens;
+    int backlog;                    /* Backlog= (0 = SOMAXCONN) */
+    int keep_alive, no_delay, reuse_port, free_bind, transparent, pass_credentials;
+    char bind_ipv6_only[16];        /* BindIPv6Only= default|both|ipv6-only */
+    char socket_user[64], socket_group[64];
+    int remove_on_stop;             /* RemoveOnStop=: remove FIFOs and Symlinks= when stopped */
+    UnitStringList symlinks;        /* Symlinks=: extra names for the first path based listener */
+    int max_connections_per_source; /* MaxConnectionsPerSource= (Accept=yes); 0 = no limit */
 
     // For Timer units
     char on_boot_sec[32];
     char on_active_sec[32];
     char timer_unit[128];
+    UnitStringList on_calendar, on_active, on_boot, on_startup, on_unit_active, on_unit_inactive;
+    int persistent;                 /* Persistent=yes */
+    int remain_after_elapse_no;     /* RemainAfterElapse=no */
+    int wake_system;                /* WakeSystem=yes (parsed; coreinitd cannot wake the system) */
+    int fixed_random_delay;         /* FixedRandomDelay=yes */
+    char accuracy_sec[32];          /* AccuracySec= (default 100ms) */
+    char randomized_delay_sec[32];  /* RandomizedDelaySec= (default 0) */
 
     // [Install] verbs
     UnitStringList wanted_by;

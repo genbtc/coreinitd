@@ -10,6 +10,11 @@ int socket_activation_is_listening(const Unit *unit) {
     return 0;
 }
 
+const char *socket_activation_first_address(const Unit *unit) {
+    (void)unit;
+    return NULL;
+}
+
 /* service_manager.c expects the daemon's global event loop pointer. */
 sd_event *event = NULL;
 

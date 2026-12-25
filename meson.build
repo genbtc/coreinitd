@@ -1,5 +1,5 @@
 project('coreinitd', 'c',
-  version : '0.29',
+  version : '0.30',
   default_options : ['warning_level=2', 'c_std=gnu11'])
 
 # Single source of truth for the version printed by `coreinitd --version`.
@@ -37,6 +37,7 @@ coreinitd_src = files(
   'src/coreinitd/enable.c',
   'src/coreinitd/control.c',
   'src/coreinitd/timerd.c',
+  'src/coreinitd/calendar.c',
   'src/helpers/parse_sec-to-int.c'
 )
 
@@ -63,6 +64,13 @@ parse_sec_test = executable('test-parse-sec',
   'src/helpers/parse_sec-to-int.c')
 
 test('parse-sec', parse_sec_test)
+
+calendar_test = executable('test-calendar',
+  'tests/test-calendar.c',
+  'src/coreinitd/calendar.c',
+  include_directories: include_directories('src/coreinitd'))
+
+test('calendar', calendar_test)
 
 unit_parsing_test = executable('test-unit-parsing',
   'tests/test-unit-parsing.c',
@@ -288,6 +296,20 @@ test('launch-env',
 
 test('dependencies-failure',
   find_program('tests/test-dependencies-failure.sh'),
+  env: {'COREINITD_BIN': coreinitd.full_path()},
+  workdir: meson.project_source_root(),
+  timeout: 90,
+  depends: coreinitd)
+
+test('timers',
+  find_program('tests/test-timers.sh'),
+  env: {'COREINITD_BIN': coreinitd.full_path()},
+  workdir: meson.project_source_root(),
+  timeout: 60,
+  depends: coreinitd)
+
+test('sockets',
+  find_program('tests/test-sockets.sh'),
   env: {'COREINITD_BIN': coreinitd.full_path()},
   workdir: meson.project_source_root(),
   timeout: 90,

@@ -34,6 +34,7 @@ follows after `TimeoutStopSec=`. `SIGCHLD` is reaped on the event loop.
 | `service_manager.c` | Service table, spawn/reap/restart, start limits, stop and kill escalation, dependency-aware `start_unit/stop_unit/restart_unit`, level-ordered shutdown. Also owns the unit registry: file-loaded units first, then a fixed pool of slots for template instances (`service_manager_instantiate`, idle ones garbage-collected). |
 | `timerd.c` | `OnBootSec=` / `OnUnitActiveSec=` timers on the main loop. |
 | `control.c` | Control socket server (`SO_PEERCRED`, mode 0600) and client for the CLI verbs. |
+| `calendar.c` | `OnCalendar=` parsing / next elapse and systemd-style time spans. |
 | `condition.c` | `Condition*=` / `Assert*=` evaluation (`|` triggers, `!` negation). |
 | `spawn_env.c` | `Environment=` and `%` specifier expansion, stdio wiring (`StandardInput/Output/Error=`) and the launch context applied in the forked child (`User=`/`Group=`, `WorkingDirectory=`, `EnvironmentFile=`, limits, `*Directory=`). |
 | `exec_hooks.c` | Exec* command runner (`ExecStartPre/Post`, `ExecStop`, `ExecStopPost`, `ExecReload`: prefixes, timeouts, `$MAINPID` etc., direct exec vs `/bin/sh -c`) and the in-daemon `systemctl set-environment` handling (manager environment). |
