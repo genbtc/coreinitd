@@ -118,6 +118,12 @@ typedef struct {
     UnitStringList read_write_paths, read_only_paths, inaccessible_paths;
     UnitStringList capability_bounding_set;
     int capability_bounding_set_assigned;
+    /* logging (logging.c) and stdin data */
+    char syslog_identifier[64], syslog_level[16], syslog_facility[16], log_level_max[16];
+    int syslog_level_prefix_no;     /* SyslogLevelPrefix=no */
+    char tty_path[128];
+    UnitStringList standard_input_text;   /* StandardInputText=: one line per assignment (unescaped) */
+    UnitStringList standard_input_data;   /* StandardInputData=: base64 chunks */
     char system_call_architectures[64];
 
     // For Socket units

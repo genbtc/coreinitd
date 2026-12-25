@@ -31,6 +31,7 @@ coreinitd_src = files(
   'src/coreinitd/spawn_env.c',
   'src/coreinitd/condition.c',
   'src/coreinitd/sandbox.c',
+  'src/coreinitd/logging.c',
   'src/coreinitd/exec_hooks.c',
   'src/coreinitd/exec_seq.c',
   'src/coreinitd/job.c',
@@ -97,6 +98,7 @@ service_manager_safety_test = executable('test-service-manager-safety',
   'src/coreinitd/spawn_env.c',
   'src/coreinitd/condition.c',
   'src/coreinitd/sandbox.c',
+  'src/coreinitd/logging.c',
   'src/coreinitd/exec_hooks.c',
   'src/coreinitd/exec_seq.c',
   'src/coreinitd/job.c',
@@ -112,7 +114,9 @@ spawn_env_test = executable('test-spawn-env',
   'src/coreinitd/spawn_env.c',
   'src/coreinitd/condition.c',
   'src/coreinitd/sandbox.c',
-  include_directories: include_directories('src/coreinitd'))
+  'src/coreinitd/logging.c',
+  include_directories: include_directories('src/coreinitd'),
+  dependencies: libsd)
 
 test('spawn-env', spawn_env_test)
 
@@ -164,6 +168,8 @@ exec_hooks_test = executable('test-exec-hooks',
   'src/coreinitd/spawn_env.c',
   'src/coreinitd/condition.c',
   'src/coreinitd/sandbox.c',
+  'src/coreinitd/logging.c',
+  dependencies: libsd,
   include_directories: include_directories('src/coreinitd'))
 
 test('exec-hooks', exec_hooks_test)
@@ -190,6 +196,7 @@ control_test = executable('test-control',
   'src/coreinitd/spawn_env.c',
   'src/coreinitd/condition.c',
   'src/coreinitd/sandbox.c',
+  'src/coreinitd/logging.c',
   'src/coreinitd/exec_hooks.c',
   'src/coreinitd/exec_seq.c',
   'src/coreinitd/job.c',
@@ -325,4 +332,11 @@ test('sandbox',
   env: {'COREINITD_BIN': coreinitd.full_path()},
   workdir: meson.project_source_root(),
   timeout: 90,
+  depends: coreinitd)
+
+test('logging',
+  find_program('tests/test-logging.sh'),
+  env: {'COREINITD_BIN': coreinitd.full_path()},
+  workdir: meson.project_source_root(),
+  timeout: 60,
   depends: coreinitd)

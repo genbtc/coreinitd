@@ -1,7 +1,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <systemd/sd-event.h>
 #include "spawn_env.h"
+
+/* logging.c expects the daemon's event loop pointer */
+sd_event *event = NULL;
 
 static int failures = 0;
 

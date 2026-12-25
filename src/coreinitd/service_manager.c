@@ -21,6 +21,7 @@
 #include "dependency.h"
 #include "job.h"
 #include "condition.h"
+#include "logging.h"
 
 int parse_sec_to_int(const char *str, int *out);
 
@@ -589,6 +590,7 @@ static int spawn_main(ServiceEntry *entry, ServiceKind kind) {
         return -1;
     }
 
+    logging_prepare(unit);
     pid_t pid = fork();
     if (pid == 0) {
         if (pipefd[0] >= 0)
