@@ -225,6 +225,8 @@ static void parse_service_verb(Unit *out, const char *key, const char *val) {
         out->no_new_privileges = parse_bool(val);
         out->no_new_privileges_set = 1;
     }
+    else if (strcasecmp(key, "WatchdogSec") == 0)
+        copy_value(out->watchdog_sec, sizeof(out->watchdog_sec), val);
     else if (strcasecmp(key, "SyslogIdentifier") == 0)
         copy_value(out->syslog_identifier, sizeof(out->syslog_identifier), val);
     else if (strcasecmp(key, "SyslogLevel") == 0)

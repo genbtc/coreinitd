@@ -119,6 +119,7 @@ typedef struct {
     UnitStringList capability_bounding_set;
     int capability_bounding_set_assigned;
     /* logging (logging.c) and stdin data */
+    char watchdog_sec[32];          /* WatchdogSec= */
     char syslog_identifier[64], syslog_level[16], syslog_facility[16], log_level_max[16];
     int syslog_level_prefix_no;     /* SyslogLevelPrefix=no */
     char tty_path[128];

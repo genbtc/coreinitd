@@ -36,7 +36,7 @@ oneshot split "/bin/sh -c 'echo o; echo e >&2'" "StandardOutput=file:$TMP/split.
 printf 'from a file\n' > "$TMP/input"
 oneshot fromfile /bin/cat "StandardInput=file:$TMP/input" "StandardOutput=truncate:$TMP/fromfile.out"
 # unsupported values fall back (the service still runs)
-oneshot journal "/bin/sh -c 'echo ran > $TMP/journal.ran'" "StandardOutput=journal"
+oneshot journal "/bin/sh -c 'echo ran > $TMP/journal.ran'" "StandardOutput=fd:stdout"
 # socket stdio without a connection is refused
 oneshot nosock /bin/true "StandardInput=socket"
 
@@ -111,8 +111,8 @@ grep -q '^second$' "$TMP/both.log" || fail "append: did not append: $(cat "$TMP/
 [ "$(cat "$TMP/split.out" 2>/dev/null)" = o ] || fail "StandardOutput=file: wrong: $(cat "$TMP/split.out" 2>/dev/null)"
 [ "$(cat "$TMP/split.split.service.err" 2>/dev/null)" = e ] || fail "StandardError=file: with %n wrong: $(ls "$TMP")"
 [ "$(cat "$TMP/fromfile.out" 2>/dev/null)" = "from a file" ] || fail "StandardInput=file: wrong: $(cat "$TMP/fromfile.out" 2>/dev/null)"
-[ "$(cat "$TMP/journal.ran" 2>/dev/null)" = ran ] || fail "service with StandardOutput=journal did not run"
-grep -q "StandardOutput/StandardError=journal is not implemented" "$LOG" || fail "unsupported value not reported"
+[ "$(cat "$TMP/journal.ran" 2>/dev/null)" = ran ] || fail "service with StandardOutput=fd:stdout did not run"
+grep -q "StandardOutput/StandardError=fd:stdout is not implemented" "$LOG" || fail "unsupported value not reported"
 [ "$(cat "$TMP/sink.log" 2>/dev/null)" = "into the sink" ] || fail "sink.log wrong: $(cat "$TMP/sink.log" 2>/dev/null)"
 grep -q "nosock.service: StandardInput/Output=socket needs an Accept=yes connection" "$LOG" || \
     grep -q "needs an Accept=yes connection" "$LOG" || fail "socket stdio without a connection was not refused"
