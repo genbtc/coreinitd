@@ -120,6 +120,7 @@ typedef struct {
     int capability_bounding_set_assigned;
     /* logging (logging.c) and stdin data */
     char watchdog_sec[32];          /* WatchdogSec= */
+    char memory_max[32], memory_high[32], cpu_quota[16], cpu_weight[16], tasks_max[16];   /* cgroup limits */
     char syslog_identifier[64], syslog_level[16], syslog_facility[16], log_level_max[16];
     int syslog_level_prefix_no;     /* SyslogLevelPrefix=no */
     char tty_path[128];

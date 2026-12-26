@@ -25,6 +25,7 @@
 #include "job.h"
 #include "condition.h"
 #include "logging.h"
+#include "cgroup.h"
 
 int parse_sec_to_int(const char *str, int *out);
 
@@ -294,6 +295,7 @@ static void signal_entry(const ServiceEntry *entry, int sig) {
     pid_t pg = entry->pgid > 0 ? entry->pgid : pid;
     if (kill(-pg, sig) < 0 && errno == ESRCH)
         kill(pid, sig);
+    cgroup_kill(entry->unit, sig);       /* anything that left the process group is still in the cgroup */
 }
 
 /* ---- observer ---------------------------------------------------------- */
@@ -471,6 +473,10 @@ static int on_kill_timer(sd_event_source *s, uint64_t usec, void *userdata) {
     pid_t pgid = entry->kill_pgid;
     if (pgid <= 0)
         return 0;
+    if (strcasecmp(entry->unit->kill_mode, "process") != 0 && cgroup_count(entry->unit) > 0) {
+        fprintf(stderr, "[service_manager] %s: cgroup still has processes, sending SIGKILL\n", unit_name_or_unknown(entry->unit));
+        cgroup_kill(entry->unit, SIGKILL);
+    }
     if (strcasecmp(entry->unit->send_sigkill, "no") == 0 || strcasecmp(entry->unit->send_sigkill, "false") == 0 ||
         strcmp(entry->unit->send_sigkill, "0") == 0) {
         fprintf(stderr, "[service_manager] %s did not exit after SIGTERM; SendSIGKILL=no, leaving it\n",
@@ -713,11 +719,13 @@ static int spawn_main(ServiceEntry *entry, ServiceKind kind) {
     }
 
     logging_prepare(unit);
+    cgroup_prepare(unit);
     pid_t pid = fork();
     if (pid == 0) {
         if (pipefd[0] >= 0)
             close(pipefd[0]);
         setpgid(0, 0);   /* own process group, so stop/restart can signal the whole service */
+        cgroup_enter(unit);
         apply_unit_environment(unit);
         if (apply_unit_stdio(unit) < 0) {
             int err = errno;
@@ -1567,6 +1575,9 @@ int service_manager_release(Unit *unit) {
 
     if (entry->kill_pgid > 0 && strcasecmp(unit->kill_mode, "process") != 0 && kill(-entry->kill_pgid, 0) == 0)
         kill(-entry->kill_pgid, SIGKILL);            /* leftovers of the instance's process group */
+    if (strcasecmp(unit->kill_mode, "process") != 0)
+        cgroup_kill(unit, SIGKILL);
+    cgroup_release(unit);
     cancel_seq(entry);
     cancel_source(&entry->start_timer);
     cancel_source(&entry->kill_timer);
@@ -1867,6 +1878,8 @@ void service_manager_stop_all(void) {
             signal_entry(entry, SIGKILL);
         else if (entry->kill_pgid > 0 && strcasecmp(entry->unit->kill_mode, "process") != 0)
             kill(-entry->kill_pgid, SIGKILL);     /* stragglers of an exited wrapper */
+        if (strcasecmp(entry->unit->kill_mode, "process") != 0)
+            cgroup_kill(entry->unit, SIGKILL);
         entry->pid = -1;
         entry->phase = PHASE_NONE;
         if (entry->state == SERVICE_STOPPING || entry->state == SERVICE_ACTIVE)

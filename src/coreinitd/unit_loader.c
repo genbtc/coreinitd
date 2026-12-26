@@ -225,6 +225,16 @@ static void parse_service_verb(Unit *out, const char *key, const char *val) {
         out->no_new_privileges = parse_bool(val);
         out->no_new_privileges_set = 1;
     }
+    else if (strcasecmp(key, "MemoryMax") == 0)
+        copy_value(out->memory_max, sizeof(out->memory_max), val);
+    else if (strcasecmp(key, "MemoryHigh") == 0)
+        copy_value(out->memory_high, sizeof(out->memory_high), val);
+    else if (strcasecmp(key, "CPUQuota") == 0)
+        copy_value(out->cpu_quota, sizeof(out->cpu_quota), val);
+    else if (strcasecmp(key, "CPUWeight") == 0)
+        copy_value(out->cpu_weight, sizeof(out->cpu_weight), val);
+    else if (strcasecmp(key, "TasksMax") == 0)
+        copy_value(out->tasks_max, sizeof(out->tasks_max), val);
     else if (strcasecmp(key, "WatchdogSec") == 0)
         copy_value(out->watchdog_sec, sizeof(out->watchdog_sec), val);
     else if (strcasecmp(key, "SyslogIdentifier") == 0)
