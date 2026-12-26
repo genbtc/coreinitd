@@ -375,3 +375,9 @@ test('warnings',
   workdir: meson.project_source_root(),
   timeout: 60,
   depends: coreinitd)
+test('reload',
+  find_program('tests/test-reload.sh'),
+  env: {'COREINITD_BIN': coreinitd.full_path()},
+  workdir: meson.project_source_root(),
+  timeout: 60,
+  depends: coreinitd)

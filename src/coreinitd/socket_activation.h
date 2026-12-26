@@ -29,6 +29,11 @@ typedef struct {
 int socket_activation_start(sd_event *event, Unit *units, size_t unit_count);
 void socket_activation_stop(void);
 
+/* Per-unit control (runtime start/stop of a .socket and unit reload). start returns the number of
+ * listeners opened, stop the number closed. */
+int socket_activation_start_unit(Unit *unit);
+int socket_activation_stop_unit(Unit *unit);
+
 /* The address of the first open listener of `unit` (NULL if none). */
 const char *socket_activation_first_address(const Unit *unit);
 

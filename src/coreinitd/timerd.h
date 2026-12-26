@@ -32,6 +32,11 @@ int timerd_start(sd_event *event, Unit *units, size_t count);
  */
 int timerd_stop(sd_event *event);
 
+/* Per-unit control (runtime start/stop of a .timer and unit reload). */
+int timerd_start_unit(Unit *unit);
+int timerd_stop_unit(Unit *unit);
+int timerd_is_active(const Unit *unit);
+
 /**
  * timerd_exit_after_fires() - Test helper for bounded daemon runs
  * @fires: number of timer callbacks after which the event loop exits

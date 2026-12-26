@@ -394,6 +394,128 @@ static int load_entries(TimerContext *ctx, const Unit *u) {
  * timerd_start() - Initialize and schedule all .timer units
  * See header file for full documentation.
  */
+static sd_event *timer_event = NULL;
+
+static int timer_slot(void) {
+    for (size_t i = 0; i < timer_count_total; i++)
+        if (!timer_contexts[i])
+            return (int)i;
+    return -1;
+}
+
+int timerd_is_active(const Unit *u) {
+    for (size_t i = 0; i < timer_count_total; i++)
+        if (timer_contexts[i] && timer_contexts[i]->timer_unit == u)
+            return 1;
+    return 0;
+}
+
+/* Schedule one timer unit. Returns 1 if it is now active, 0 if it has nothing to schedule (or already runs). */
+int timerd_start_unit(Unit *u) {
+    if (!u || u->type != UNIT_TIMER || !timer_event || timerd_is_active(u))
+        return 0;
+    int slot = timer_slot();
+    if (slot < 0) {
+        if (timer_count_total >= MAX_TIMERS) {
+            fprintf(stderr, "[timerd] Too many timers; ignoring %s\n", u->name);
+            return 0;
+        }
+        slot = (int)timer_count_total;
+    }
+    TimerContext *ctx = calloc(1, sizeof(*ctx));
+    if (!ctx) {
+        fprintf(stderr, "[timerd] Failed to allocate timer context\n");
+        return -1;
+    }
+    ctx->timer_unit = u;
+    ctx->start_mono = mono_usec();
+    ctx->persistent = u->persistent;
+    ctx->accuracy_usec = 100000;    /* systemd defaults to 1min; coreinitd keeps timers prompt */
+    ctx->fixed_random_delay = u->fixed_random_delay;
+
+    uint64_t v;
+    if (u->accuracy_sec[0]) {
+        if (parse_timespan_usec(u->accuracy_sec, &v) == 0 && v > 0 && v != UINT64_MAX)
+        ctx->accuracy_usec = v;
+        else
+        fprintf(stderr, "[timerd] %s: ignoring invalid AccuracySec=%s\n", u->name, u->accuracy_sec);
+    }
+    if (u->randomized_delay_sec[0]) {
+        if (parse_timespan_usec(u->randomized_delay_sec, &v) == 0 && v != UINT64_MAX)
+        ctx->random_delay_usec = v;
+        else
+        fprintf(stderr, "[timerd] %s: ignoring invalid RandomizedDelaySec=%s\n", u->name, u->randomized_delay_sec);
+    }
+    if (u->wake_system)
+        fprintf(stderr, "[timerd] %s: WakeSystem= is not supported and is ignored\n", u->name);
+
+    if (load_entries(ctx, u) == 0) {
+        fprintf(stderr, "[timerd] Skipping %s (no valid On*Sec= or OnCalendar= trigger)\n", u->name);
+        free(ctx);
+        return 0;
+    }
+
+    ctx->service = find_service_for_timer(u, all_units, unit_total);
+    if (!ctx->service)
+        fprintf(stderr, "[timerd] Warning: %s has no associated service unit\n", u->name);
+
+    if (ctx->persistent) {
+        time_t stamp;
+        if (stamp_read(ctx, &stamp) == 0) {
+        ctx->last_trigger_real = stamp;
+        ctx->catchup_pending = 1;
+        /* only a catch-up if a calendar elapse fell between the stamp and now */
+        int missed = 0;
+        time_t now_s = (time_t)(real_usec() / USEC_PER_SEC);
+        for (int k = 0; k < ctx->n; k++) {
+            time_t next;
+            if (ctx->entries[k].kind == E_CALENDAR && calendar_next(&ctx->entries[k].cal, stamp, &next) == 0 &&
+            next <= now_s)
+            missed = 1;
+        }
+        if (!missed) {
+            ctx->catchup_pending = 0;
+            ctx->last_trigger_real = 0;
+        } else
+            fprintf(stderr, "[timerd] %s: Persistent= catching up on a missed elapse\n", u->name);
+        }
+    }
+
+    int r = sd_event_add_time(timer_event, &ctx->source, CLOCK_MONOTONIC, mono_usec() + RESYNC_USEC,
+                  ctx->accuracy_usec, on_timer_event, ctx);
+    if (r < 0) {
+        fprintf(stderr, "[timerd] Failed to schedule timer %s: %s\n", u->name, strerror(-r));
+        free(ctx);
+        return 0;
+    }
+    sd_event_source_set_enabled(ctx->source, SD_EVENT_OFF);
+
+    timer_contexts[slot] = ctx;
+    if ((size_t)slot == timer_count_total)
+        timer_count_total++;
+    arm(ctx);
+
+    if (!observer_installed) {
+        service_manager_add_observer(on_service_event, NULL);
+        observer_installed = 1;
+    }
+    return 1;
+}
+
+/* Cancel one timer unit. Returns 1 if it was active. */
+int timerd_stop_unit(Unit *u) {
+    for (size_t i = 0; i < timer_count_total; i++) {
+        if (timer_contexts[i] && timer_contexts[i]->timer_unit == u) {
+            sd_event_source_unref(timer_contexts[i]->source);
+            free(timer_contexts[i]);
+            timer_contexts[i] = NULL;
+            fprintf(stderr, "[timerd] Stopped %s\n", u->name);
+            return 1;
+        }
+    }
+    return 0;
+}
+
 int timerd_start(sd_event *event, Unit *units, size_t count) {
     if (!event || !units || count == 0) {
         fprintf(stderr, "[timerd] Invalid arguments to timerd_start\n");
@@ -402,96 +524,13 @@ int timerd_start(sd_event *event, Unit *units, size_t count) {
 
     all_units = units;
     unit_total = count;
+    timer_event = event;
     srandom((unsigned)(getpid() ^ (unsigned)time(NULL)));
 
     int timer_count = 0;
-    uint64_t started = mono_usec();
-
-    for (size_t i = 0; i < count; i++) {
-        Unit *u = &units[i];
-        if (u->type != UNIT_TIMER) continue;
-        if (timer_count_total >= MAX_TIMERS) {
-            fprintf(stderr, "[timerd] Too many timers; ignoring %s\n", u->name);
-            continue;
-        }
-
-        TimerContext *ctx = calloc(1, sizeof(*ctx));
-        if (!ctx) {
-            fprintf(stderr, "[timerd] Failed to allocate timer context\n");
-            return -1;
-        }
-        ctx->timer_unit = u;
-        ctx->start_mono = started;
-        ctx->persistent = u->persistent;
-        ctx->accuracy_usec = 100000;    /* systemd defaults to 1min; coreinitd keeps timers prompt */
-        ctx->fixed_random_delay = u->fixed_random_delay;
-
-        uint64_t v;
-        if (u->accuracy_sec[0]) {
-            if (parse_timespan_usec(u->accuracy_sec, &v) == 0 && v > 0 && v != UINT64_MAX)
-                ctx->accuracy_usec = v;
-            else
-                fprintf(stderr, "[timerd] %s: ignoring invalid AccuracySec=%s\n", u->name, u->accuracy_sec);
-        }
-        if (u->randomized_delay_sec[0]) {
-            if (parse_timespan_usec(u->randomized_delay_sec, &v) == 0 && v != UINT64_MAX)
-                ctx->random_delay_usec = v;
-            else
-                fprintf(stderr, "[timerd] %s: ignoring invalid RandomizedDelaySec=%s\n", u->name, u->randomized_delay_sec);
-        }
-        if (u->wake_system)
-            fprintf(stderr, "[timerd] %s: WakeSystem= is not supported and is ignored\n", u->name);
-
-        if (load_entries(ctx, u) == 0) {
-            fprintf(stderr, "[timerd] Skipping %s (no valid On*Sec= or OnCalendar= trigger)\n", u->name);
-            free(ctx);
-            continue;
-        }
-
-        ctx->service = find_service_for_timer(u, units, count);
-        if (!ctx->service)
-            fprintf(stderr, "[timerd] Warning: %s has no associated service unit\n", u->name);
-
-        if (ctx->persistent) {
-            time_t stamp;
-            if (stamp_read(ctx, &stamp) == 0) {
-                ctx->last_trigger_real = stamp;
-                ctx->catchup_pending = 1;
-                /* only a catch-up if a calendar elapse fell between the stamp and now */
-                int missed = 0;
-                time_t now_s = (time_t)(real_usec() / USEC_PER_SEC);
-                for (int k = 0; k < ctx->n; k++) {
-                    time_t next;
-                    if (ctx->entries[k].kind == E_CALENDAR && calendar_next(&ctx->entries[k].cal, stamp, &next) == 0 &&
-                        next <= now_s)
-                        missed = 1;
-                }
-                if (!missed) {
-                    ctx->catchup_pending = 0;
-                    ctx->last_trigger_real = 0;
-                } else
-                    fprintf(stderr, "[timerd] %s: Persistent= catching up on a missed elapse\n", u->name);
-            }
-        }
-
-        int r = sd_event_add_time(event, &ctx->source, CLOCK_MONOTONIC, mono_usec() + RESYNC_USEC,
-                                  ctx->accuracy_usec, on_timer_event, ctx);
-        if (r < 0) {
-            fprintf(stderr, "[timerd] Failed to schedule timer %s: %s\n", u->name, strerror(-r));
-            free(ctx);
-            continue;
-        }
-        sd_event_source_set_enabled(ctx->source, SD_EVENT_OFF);
-
-        timer_contexts[timer_count_total++] = ctx;
-        arm(ctx);
-        timer_count++;
-    }
-
-    if (timer_count_total > 0 && !observer_installed) {
-        service_manager_add_observer(on_service_event, NULL);
-        observer_installed = 1;
-    }
+    for (size_t i = 0; i < count; i++)
+        if (units[i].name[0])
+            timer_count += timerd_start_unit(&units[i]);
 
     fprintf(stderr, "[timerd] Initialized %d timer unit(s)\n", timer_count);
     return 0;
@@ -526,6 +565,7 @@ int timerd_stop(sd_event *event) {
     observed_fires = 0;
     all_units = NULL;
     unit_total = 0;
+    timer_event = NULL;
 
     fprintf(stderr, "[timerd] All timers stopped and cleaned up\n");
     return 0;

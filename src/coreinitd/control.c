@@ -18,6 +18,7 @@
 #include "service_manager.h"
 #include "job.h"
 #include "socket_activation.h"
+#include "timerd.h"
 
 #define CONTROL_REQUEST_MAX 2048
 #define CONTROL_REPLY_MAX (256 * 1024)
@@ -28,7 +29,7 @@
 extern char **environ;
 
 static const char *const commands[] = {
-    "start", "stop", "restart", "reload", "status",
+    "start", "stop", "restart", "reload", "daemon-reload", "status",
     "set-environment", "unset-environment", "show-environment",
     NULL
 };
@@ -212,7 +213,12 @@ static void unit_state_text(const Unit *u, char *buf, size_t len, int *active) {
         *active = u->target_active;
         snprintf(buf, len, u->target_active ? "active" : "inactive (dead)");
     } else if (u->type == UNIT_TIMER) {
-        snprintf(buf, len, "loaded (timer for %s)", u->timer_unit[0] ? u->timer_unit : "?");
+        if (timerd_is_active(u)) {
+            *active = 1;
+            snprintf(buf, len, "active (waiting) for %s", u->timer_unit[0] ? u->timer_unit : "its service");
+        } else {
+            snprintf(buf, len, "inactive (dead)");
+        }
     } else {
         snprintf(buf, len, "unknown");
     }
@@ -320,6 +326,49 @@ static Deferred *deferred_new(const char *verb, Unit *u) {
     return d;
 }
 
+/* Sockets and timers need no job: opening or closing the listeners / the timer is immediate. */
+static int cmd_start_stop_activator(Reply *r, const char *verb, Unit *u) {
+    int is_socket = u->type == UNIT_SOCKET;
+    int is_start = strcmp(verb, "start") == 0, is_stop = strcmp(verb, "stop") == 0;
+    char state[200];
+    int active = 0;
+
+    if (!is_stop && u->refuse_manual_start) {
+        say(r, "%s: %s refuses manual start (RefuseManualStart=yes)\n", verb, base_name(u->name));
+        return 1;
+    }
+    if (!is_start && u->refuse_manual_stop) {
+        say(r, "%s: %s refuses manual stop (RefuseManualStop=yes)\n", verb, base_name(u->name));
+        return 1;
+    }
+
+    unit_state_text(u, state, sizeof(state), &active);
+    if (!is_start) {
+        if (active) {
+            if (is_socket) socket_activation_stop_unit(u); else timerd_stop_unit(u);
+        } else if (is_stop) {
+            say(r, "%s is not running\n", base_name(u->name));
+            return 0;
+        }
+    }
+    if (!is_stop) {
+        unit_state_text(u, state, sizeof(state), &active);
+        if (active) {
+            say(r, "%s is already running: %s\n", base_name(u->name), state);
+            return 0;
+        }
+        if (is_socket) socket_activation_start_unit(u); else timerd_start_unit(u);
+    }
+    unit_state_text(u, state, sizeof(state), &active);
+    if (is_stop ? active : !active) {
+        say(r, "%s: failed to %s %s: %s (see the daemon log)\n", verb, verb, base_name(u->name), state);
+        return 1;
+    }
+    say(r, "%s %s: %s\n", is_stop ? "Stopped" : (strcmp(verb, "restart") == 0 ? "Restarted" : "Started"),
+        base_name(u->name), state);
+    return 0;
+}
+
 static int cmd_start_stop_restart(Reply *r, const char *verb, const char *name) {
     Unit *u = find_unit(name);
     if (!u) {
@@ -327,10 +376,10 @@ static int cmd_start_stop_restart(Reply *r, const char *verb, const char *name) 
         return CONTROL_STATUS_NO_SUCH_UNIT;
     }
 
+    if (u->type == UNIT_SOCKET || u->type == UNIT_TIMER)
+        return cmd_start_stop_activator(r, verb, u);
     if (u->type != UNIT_SERVICE && u->type != UNIT_TARGET) {
-        say(r, "%s: %s is a %s unit; only services and targets can be started or stopped at runtime "
-               "(sockets and timers are set up when the daemon starts)\n",
-            verb, base_name(u->name), type_name(u));
+        say(r, "%s: %s is a %s unit and cannot be started or stopped\n", verb, base_name(u->name), type_name(u));
         return 1;
     }
 
@@ -493,6 +542,12 @@ static int cmd_show_environment(Reply *r) {
     return 0;
 }
 
+static int (*reload_handler)(char *msg, size_t len) = NULL;
+
+void control_set_reload_handler(int (*fn)(char *msg, size_t len)) {
+    reload_handler = fn;
+}
+
 static int handle_request(const char *line, Reply *r_out);
 
 int control_handle_request(const char *line, char *out, size_t out_len) {
@@ -533,6 +588,16 @@ static int handle_request(const char *line, Reply *r_out) {
         if (cmd_unit_required(r, verb, argc))
             return 1;
         return cmd_reload(r, argv[1]);
+    }
+    if (strcmp(verb, "daemon-reload") == 0 || strcmp(verb, "reload-units") == 0) {
+        if (!reload_handler) {
+            say(r, "daemon-reload: not supported by this daemon\n");
+            return 1;
+        }
+        char msg[1024] = "";
+        int code = reload_handler(msg, sizeof(msg));
+        say(r, "%s", msg);
+        return code;
     }
     if (strcmp(verb, "status") == 0)
         return cmd_status(r, argc, argv);

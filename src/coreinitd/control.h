@@ -46,6 +46,10 @@ void control_stop(void);
  */
 int control_handle_request(const char *line, char *out, size_t out_len);
 
+/* `daemon-reload`: the daemon registers a function that re-reads the unit files, writes a summary
+ * into msg and returns the exit code. */
+void control_set_reload_handler(int (*fn)(char *msg, size_t len));
+
 /* Client side: send argv as one request, print the reply. Returns the exit code to use. */
 int control_client(const char *override, int argc, char **argv);
 
