@@ -369,3 +369,9 @@ test('cgroup',
   workdir: meson.project_source_root(),
   timeout: 60,
   depends: coreinitd)
+test('warnings',
+  find_program('tests/test-warnings.sh'),
+  env: {'COREINITD_BIN': coreinitd.full_path()},
+  workdir: meson.project_source_root(),
+  timeout: 60,
+  depends: coreinitd)

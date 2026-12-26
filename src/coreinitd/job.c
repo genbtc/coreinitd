@@ -352,9 +352,15 @@ static void on_service_event(Unit *unit, ServiceEvent ev, void *userdata) {
         unit_gone_hook(unit);
 
     /* Advance every transaction (a pump may complete and free the one being visited). */
-    Txn *snapshot[64];
-    size_t ns = 0;
-    for (Txn *t = txns; t && ns < 64; t = t->next)
+    size_t cap = 0, ns = 0;
+    for (Txn *t = txns; t; t = t->next)
+        cap++;
+    Txn **snapshot = cap ? malloc(cap * sizeof(*snapshot)) : NULL;
+    if (cap && !snapshot) {
+        fprintf(stderr, "[job] out of memory advancing %zu transactions\n", cap);
+        return;
+    }
+    for (Txn *t = txns; t && ns < cap; t = t->next)
         snapshot[ns++] = t;
     for (size_t k = 0; k < ns; k++) {
         int alive = 0;
@@ -363,6 +369,7 @@ static void on_service_event(Unit *unit, ServiceEvent ev, void *userdata) {
         if (alive)
             pump(snapshot[k]);
     }
+    free(snapshot);
 }
 
 static int on_job_timeout(sd_event_source *s, uint64_t usec, void *userdata) {

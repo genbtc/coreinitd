@@ -41,6 +41,9 @@ const char *unit_section_name(UnitSection section);
  */
 VerbClass unit_verb_classify(UnitSection section, const char *key, char *msg, size_t msg_len);
 
+/* Is `key` a hardening option (ignoring it weakens the unit's sandbox)? */
+int unit_verb_is_security(const char *key);
+
 /* Print the whole registry (--list-verbs). */
 void unit_verbs_print_table(FILE *out);
 
