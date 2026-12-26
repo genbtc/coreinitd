@@ -35,6 +35,9 @@ follows after `TimeoutStopSec=`. `SIGCHLD` is reaped on the event loop.
 | `timerd.c` | `OnBootSec=` / `OnUnitActiveSec=` timers on the main loop. |
 | `control.c` | Control socket server (`SO_PEERCRED`, mode 0600) and client for the CLI verbs. |
 | `calendar.c` | `OnCalendar=` parsing / next elapse and systemd-style time spans. |
+| `sandbox.c` | Namespaces, mounts and capability bounding set applied in the child before exec. |
+| `logging.c` | `journal`/`syslog` capture: per-unit pipes, line splitting, log files, syslog datagrams. |
+| `cgroup.c` | cgroup v2 per-service groups, limits and kill; no-op without cgroup v2. |
 | `condition.c` | `Condition*=` / `Assert*=` evaluation (`|` triggers, `!` negation). |
 | `spawn_env.c` | `Environment=` and `%` specifier expansion, stdio wiring (`StandardInput/Output/Error=`) and the launch context applied in the forked child (`User=`/`Group=`, `WorkingDirectory=`, `EnvironmentFile=`, limits, `*Directory=`). |
 | `exec_hooks.c` | Exec* command runner (`ExecStartPre/Post`, `ExecStop`, `ExecStopPost`, `ExecReload`: prefixes, timeouts, `$MAINPID` etc., direct exec vs `/bin/sh -c`) and the in-daemon `systemctl set-environment` handling (manager environment). |

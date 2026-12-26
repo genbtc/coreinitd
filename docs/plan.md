@@ -9,7 +9,7 @@ one or a few reviewable PRs, each with tests and a version bump.
 normal and ASan/UBSan suites are clean; coreinitd has run as the author's real `--user` session for a few
 weeks with daily services (gpg-agent, a socket service, a timer).
 
-## Done (0.1 - 0.30)
+## Done (0.1 - 0.31)
 
 - Unit loading (continuation lines, bounded reads, drop-ins), `Environment=`, `%` specifiers, `systemctl set-environment` handled in-daemon.
 - Control socket: start/stop/restart/reload/status/set-environment with deferred replies; graceful shutdown.
@@ -23,15 +23,9 @@ weeks with daily services (gpg-agent, a socket service, a timer).
 - Launch context (0.28): `User=`, `Group=`, `SupplementaryGroups=`, `WorkingDirectory=`, `RootDirectory=`, `EnvironmentFile=`, `UMask=`, `Nice=`, `OOMScoreAdjust=`, `LimitNOFILE/CORE/NPROC=`, `Runtime/State/Cache/Logs/ConfigurationDirectory=` with modes and `RuntimeDirectoryPreserve=`.
 - Dependencies and failure handling (0.29): `BindsTo=`, `Requisite=`, `Conflicts=`, `OnFailure=`, `StopWhenUnneeded=`, `RefuseManualStart/Stop=`, `JobTimeoutSec=`, `StartLimitAction=`, `Condition*=`/`Assert*=` (see `condition.c`), a sliding `StartLimitIntervalSec=` window, `RestartPreventExitStatus=`, `SendSIGKILL=`, `SuccessExitStatus=` ranges and signal names.
 - Timers (0.30): `OnCalendar=` (`calendar.c`), `OnActiveSec=`, `OnStartupSec=`, `OnUnitInactiveSec=`, `Persistent=`, `AccuracySec=`, `RandomizedDelaySec=`, `RemainAfterElapse=`.
+- Logging, sandboxing, tracking (0.31): `StandardOutput=journal|syslog` backend (`logging.c`), `StandardInput=tty|data`, namespace/mount/capability sandboxing (`sandbox.c`), cgroup v2 tracking and limits with process-group fallback (`cgroup.c`), `WatchdogSec=`, `Type=dbus`. Left: `StandardInput=fd:name`.
 - Sockets (0.30): `ListenDatagram=`, `ListenSequentialPacket=`, `ListenFIFO=`, `ListenNetlink=`, IPv6 and bare ports, several listeners per unit, `SocketMode=`, `SocketUser=/SocketGroup=`, `RemoveOnStop=`, `Symlinks=`, `Backlog=`, `KeepAlive=`, `NoDelay=`, `ReusePort=`, `FreeBind=`, `Transparent=`, `PassCredentials=`, `BindIPv6Only=`, `MaxConnectionsPerSource=`.
 - Timers (`OnBootSec=`, `OnUnitActiveSec=`, ...) in the main event loop.
-
-## 0.31 - logging, tracking, sandboxing
-
-- A logging backend (capture of stdout/stderr into per-service logs), finishing `StandardOutput=journal|syslog`, `SyslogIdentifier=`; `StandardInput=tty|data`, `fd:name`.
-- cgroup v2 based process tracking where available (reliable `KillMode=`, `MemoryMax=`, `CPUQuota=`), process groups as the fallback.
-- Sandboxing: `CapabilityBoundingSet=`, `PrivateTmp=`, `PrivateDevices=`, `PrivateNetwork=`, `ProtectSystem=`, `ProtectHome=`, `ReadWritePaths=`, `ReadOnlyPaths=`.
-- `WatchdogSec=` with `WATCHDOG=1`; `Type=dbus`.
 
 ## 0.32 - robustness and usability
 

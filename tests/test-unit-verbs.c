@@ -35,12 +35,12 @@ int main(void) {
     /* Parsed but ignored at runtime. */
     expect_class("After", UNIT_SECTION_UNIT, "After", VERB_CLASS_OK);
     expect_class("ExecStartPre", UNIT_SECTION_SERVICE, "ExecStartPre", VERB_CLASS_OK);
-    expect_class("Type", UNIT_SECTION_SERVICE, "Type", VERB_CLASS_PARSED_ONLY);
+    expect_class("Type", UNIT_SECTION_SERVICE, "Type", VERB_CLASS_OK);
     expect_class("SocketMode", UNIT_SECTION_SOCKET, "SocketMode", VERB_CLASS_OK);
     expect_class("WantedBy", UNIT_SECTION_INSTALL, "WantedBy", VERB_CLASS_OK);
 
     /* Real systemd verbs not parsed yet, including prefix patterns. */
-    expect_class("CapabilityBoundingSet", UNIT_SECTION_SERVICE, "CapabilityBoundingSet", VERB_CLASS_UNIMPLEMENTED);
+    expect_class("DefaultDependencies", UNIT_SECTION_UNIT, "DefaultDependencies", VERB_CLASS_UNIMPLEMENTED);
     expect_class("User", UNIT_SECTION_SERVICE, "User", VERB_CLASS_OK);
     expect_class("EnvironmentFile", UNIT_SECTION_SERVICE, "EnvironmentFile", VERB_CLASS_OK);
     expect_class("RuntimeDirectoryMode", UNIT_SECTION_SERVICE, "RuntimeDirectoryMode", VERB_CLASS_OK);

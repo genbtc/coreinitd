@@ -225,6 +225,89 @@ static void parse_service_verb(Unit *out, const char *key, const char *val) {
         out->no_new_privileges = parse_bool(val);
         out->no_new_privileges_set = 1;
     }
+    else if (strcasecmp(key, "MemoryMax") == 0)
+        copy_value(out->memory_max, sizeof(out->memory_max), val);
+    else if (strcasecmp(key, "MemoryHigh") == 0)
+        copy_value(out->memory_high, sizeof(out->memory_high), val);
+    else if (strcasecmp(key, "CPUQuota") == 0)
+        copy_value(out->cpu_quota, sizeof(out->cpu_quota), val);
+    else if (strcasecmp(key, "CPUWeight") == 0)
+        copy_value(out->cpu_weight, sizeof(out->cpu_weight), val);
+    else if (strcasecmp(key, "TasksMax") == 0)
+        copy_value(out->tasks_max, sizeof(out->tasks_max), val);
+    else if (strcasecmp(key, "WatchdogSec") == 0)
+        copy_value(out->watchdog_sec, sizeof(out->watchdog_sec), val);
+    else if (strcasecmp(key, "SyslogIdentifier") == 0)
+        copy_value(out->syslog_identifier, sizeof(out->syslog_identifier), val);
+    else if (strcasecmp(key, "SyslogLevel") == 0)
+        copy_value(out->syslog_level, sizeof(out->syslog_level), val);
+    else if (strcasecmp(key, "SyslogFacility") == 0)
+        copy_value(out->syslog_facility, sizeof(out->syslog_facility), val);
+    else if (strcasecmp(key, "LogLevelMax") == 0)
+        copy_value(out->log_level_max, sizeof(out->log_level_max), val);
+    else if (strcasecmp(key, "SyslogLevelPrefix") == 0)
+        out->syslog_level_prefix_no = !parse_bool(val);
+    else if (strcasecmp(key, "TTYPath") == 0)
+        copy_value(out->tty_path, sizeof(out->tty_path), val);
+    else if (strcasecmp(key, "StandardInputText") == 0) {
+        if (!*val) {
+            out->standard_input_text.count = 0;
+        } else {
+            char un[UNIT_VALUE_LEN];
+            size_t w = 0;
+            for (const char *r = val; *r && w + 2 < sizeof(un); r++) {
+                if (*r == '\\' && r[1]) {
+                    r++;
+                    un[w++] = *r == 'n' ? '\n' : *r == 't' ? '\t' : *r;
+                } else
+                    un[w++] = *r;
+            }
+            un[w++] = '\n';                               /* every assignment is a line */
+            un[w] = '\0';
+            append_value(&out->standard_input_text, un);
+        }
+    }
+    else if (strcasecmp(key, "StandardInputData") == 0) {
+        if (!*val)
+            out->standard_input_data.count = 0;
+        else
+            append_value(&out->standard_input_data, val);
+    }
+    else if (strcasecmp(key, "PrivateTmp") == 0)
+        out->private_tmp = parse_bool(val);
+    else if (strcasecmp(key, "PrivateDevices") == 0)
+        out->private_devices = parse_bool(val);
+    else if (strcasecmp(key, "PrivateNetwork") == 0)
+        out->private_network = parse_bool(val);
+    else if (strcasecmp(key, "ProtectKernelTunables") == 0)
+        out->protect_kernel_tunables = parse_bool(val);
+    else if (strcasecmp(key, "ProtectControlGroups") == 0)
+        out->protect_control_groups = parse_bool(val);
+    else if (strcasecmp(key, "ProtectSystem") == 0)
+        copy_value(out->protect_system, sizeof(out->protect_system), val);
+    else if (strcasecmp(key, "ProtectHome") == 0)
+        copy_value(out->protect_home, sizeof(out->protect_home), val);
+    else if (strcasecmp(key, "ReadWritePaths") == 0 || strcasecmp(key, "ReadOnlyPaths") == 0 ||
+             strcasecmp(key, "InaccessiblePaths") == 0) {
+        UnitStringList *l = strcasecmp(key, "ReadWritePaths") == 0 ? &out->read_write_paths
+                          : strcasecmp(key, "ReadOnlyPaths") == 0 ? &out->read_only_paths
+                          : &out->inaccessible_paths;
+        if (!*val)
+            l->count = 0;
+        char tmp[UNIT_VALUE_LEN];
+        copy_value(tmp, sizeof(tmp), val);
+        for (char *save, *w = strtok_r(tmp, " \t", &save); w; w = strtok_r(NULL, " \t", &save))
+            append_value(l, w);
+    }
+    else if (strcasecmp(key, "CapabilityBoundingSet") == 0) {
+        out->capability_bounding_set_assigned = 1;
+        if (!*val)
+            out->capability_bounding_set.count = 0;     /* an empty assignment: no capabilities at all */
+        char tmp[UNIT_VALUE_LEN];
+        copy_value(tmp, sizeof(tmp), val);
+        for (char *save, *w = strtok_r(tmp, " \t", &save); w; w = strtok_r(NULL, " \t", &save))
+            append_value(&out->capability_bounding_set, w);
+    }
     else if (strcasecmp(key, "Restart") == 0)
         copy_value(out->restart, sizeof(out->restart), val);
     else if (strcasecmp(key, "RestartForceExitStatus") == 0)

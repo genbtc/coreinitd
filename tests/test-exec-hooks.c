@@ -3,7 +3,11 @@
 #include <string.h>
 #include <unistd.h>
 #include <time.h>
+#include <systemd/sd-event.h>
 #include "exec_hooks.h"
+
+/* logging.c expects the daemon's event loop pointer */
+sd_event *event = NULL;
 
 static int failures = 0;
 

@@ -52,6 +52,7 @@ typedef struct {
 #include "notify.h"
 #include <sys/prctl.h>
 #include "socket_activation.h"
+#include "logging.h"
 #include "timerd.h"
 #include "event_loop.h"
 
@@ -697,6 +698,7 @@ int main(int argc, char **argv) {
     notify_stop();
     timerd_stop(event);
     socket_activation_stop();
+    logging_shutdown();
     event_loop_shutdown();
 
     fprintf(stderr, "[coreinitd-main] Stopped All & Shutdown.\n");

@@ -9,6 +9,9 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <signal.h>
+#include <systemd/sd-bus.h>
+#include <inttypes.h>
+#include "calendar.h"
 #include <time.h>
 #include <dirent.h>
 #include <fcntl.h>
@@ -21,6 +24,8 @@
 #include "dependency.h"
 #include "job.h"
 #include "condition.h"
+#include "logging.h"
+#include "cgroup.h"
 
 int parse_sec_to_int(const char *str, int *out);
 
@@ -167,7 +172,9 @@ static int status_forces_restart(const Unit *unit, int status) {
     return status_in_list(&unit->restart_force_exit_status, status);
 }
 
-static int restart_policy_allows(const Unit *unit, int status) {
+#define SYNTHETIC_FAILURE (1 << 8)      /* wait status "exit 1" for failures without a process */
+
+static int restart_policy_allows(const Unit *unit, int status, int watchdog) {
     if (!unit)
         return 0;
 
@@ -192,7 +199,13 @@ static int restart_policy_allows(const Unit *unit, int status) {
     if (strcasecmp(policy, "on-failure") == 0)
         return !status_is_success(unit, status);
     if (strcasecmp(policy, "on-success") == 0)
-        return status_is_success(unit, status);
+        return status_is_success(unit, status) && !watchdog;
+    if (strcasecmp(policy, "on-watchdog") == 0)
+        return watchdog;
+    if (strcasecmp(policy, "on-abnormal") == 0)
+        return watchdog || WIFSIGNALED(status) || status == SYNTHETIC_FAILURE;
+    if (strcasecmp(policy, "on-abort") == 0)
+        return WIFSIGNALED(status) && !status_is_success(unit, status);
 
     fprintf(stderr, "[service_manager] Unsupported Restart=%s for %s; not restarting\n",
             policy, unit_name_or_unknown(unit));
@@ -282,6 +295,7 @@ static void signal_entry(const ServiceEntry *entry, int sig) {
     pid_t pg = entry->pgid > 0 ? entry->pgid : pid;
     if (kill(-pg, sig) < 0 && errno == ESRCH)
         kill(pid, sig);
+    cgroup_kill(entry->unit, sig);       /* anything that left the process group is still in the cgroup */
 }
 
 /* ---- observer ---------------------------------------------------------- */
@@ -324,7 +338,7 @@ static void emit(ServiceEntry *entry, ServiceEvent ev) {
 
 /* ---- types -------------------------------------------------------------- */
 
-typedef enum { TYPE_SIMPLE, TYPE_EXEC, TYPE_ONESHOT, TYPE_FORKING, TYPE_NOTIFY } ServiceKind;
+typedef enum { TYPE_SIMPLE, TYPE_EXEC, TYPE_ONESHOT, TYPE_FORKING, TYPE_NOTIFY, TYPE_DBUS } ServiceKind;
 
 static const char *notify_path = NULL;
 
@@ -349,9 +363,13 @@ static ServiceKind service_kind(const Unit *unit) {
                 unit_name_or_unknown(unit));
         return TYPE_SIMPLE;
     }
-    if (strcasecmp(t, "dbus") == 0)
-        fprintf(stderr, "[service_manager] %s: Type=%s is not implemented yet, treating it as Type=simple\n",
-                unit_name_or_unknown(unit), t);
+    if (strcasecmp(t, "dbus") == 0) {
+        if (unit->bus_name[0])
+            return TYPE_DBUS;
+        fprintf(stderr, "[service_manager] %s: Type=dbus needs BusName=; treating it as Type=simple\n",
+                unit_name_or_unknown(unit));
+        return TYPE_SIMPLE;
+    }
     else
         fprintf(stderr, "[service_manager] %s: unknown Type=%s, treating it as Type=simple\n",
                 unit_name_or_unknown(unit), t);
@@ -360,7 +378,6 @@ static ServiceKind service_kind(const Unit *unit) {
 
 /* ---- helpers ------------------------------------------------------------ */
 
-#define SYNTHETIC_FAILURE (1 << 8)      /* wait status "exit 1" for failures without a process */
 
 static ServiceEntry *find_entry(Unit *unit) {
     if (!unit)
@@ -403,6 +420,8 @@ static int arm_timer(ServiceEntry *entry, sd_event_source **slot, int seconds,
 static void begin_stop_post(ServiceEntry *entry);
 static void finalize(ServiceEntry *entry);
 static void start_failed(ServiceEntry *entry, int status, const char *why);
+static int dbus_wait_for_name(ServiceEntry *entry);
+static void start_post(ServiceEntry *entry);
 
 /* ---- Restart= ------------------------------------------------------------ */
 
@@ -454,6 +473,10 @@ static int on_kill_timer(sd_event_source *s, uint64_t usec, void *userdata) {
     pid_t pgid = entry->kill_pgid;
     if (pgid <= 0)
         return 0;
+    if (strcasecmp(entry->unit->kill_mode, "process") != 0 && cgroup_count(entry->unit) > 0) {
+        fprintf(stderr, "[service_manager] %s: cgroup still has processes, sending SIGKILL\n", unit_name_or_unknown(entry->unit));
+        cgroup_kill(entry->unit, SIGKILL);
+    }
     if (strcasecmp(entry->unit->send_sigkill, "no") == 0 || strcasecmp(entry->unit->send_sigkill, "false") == 0 ||
         strcmp(entry->unit->send_sigkill, "0") == 0) {
         fprintf(stderr, "[service_manager] %s did not exit after SIGTERM; SendSIGKILL=no, leaving it\n",
@@ -487,10 +510,116 @@ static int on_start_timeout(sd_event_source *s, uint64_t usec, void *userdata) {
     return 0;
 }
 
+/* ---- Type=dbus ------------------------------------------------------------------- */
+
+static sd_bus *bus_conn = NULL;
+
+static int dbus_connect(void) {
+    if (bus_conn)
+        return 0;
+    sd_bus *b = NULL;
+    int r = geteuid() == 0 ? sd_bus_open_system(&b) : sd_bus_open_user(&b);
+    if (r < 0) {
+        fprintf(stderr, "[service_manager] Cannot connect to the D-Bus %s bus: %s\n",
+                geteuid() == 0 ? "system" : "session", strerror(-r));
+        return -1;
+    }
+    if (event)
+        sd_bus_attach_event(b, event, SD_EVENT_PRIORITY_NORMAL);
+    bus_conn = b;
+    return 0;
+}
+
+static void dbus_name_seen(ServiceEntry *entry) {
+    if (entry->bus_slot) {
+        sd_bus_slot_unref(entry->bus_slot);
+        entry->bus_slot = NULL;
+    }
+    if (entry->phase == PHASE_START_READY && entry->pid > 0) {
+        fprintf(stderr, "[service_manager] %s acquired %s\n", unit_name_or_unknown(entry->unit), entry->unit->bus_name);
+        start_post(entry);
+    }
+}
+
+static int on_name_owner_changed(sd_bus_message *m, void *userdata, sd_bus_error *err) {
+    (void)err;
+    ServiceEntry *entry = userdata;
+    const char *name = NULL, *old_owner = NULL, *new_owner = NULL;
+    if (sd_bus_message_read(m, "sss", &name, &old_owner, &new_owner) >= 0 && new_owner && *new_owner)
+        dbus_name_seen(entry);
+    return 0;
+}
+
+static int dbus_wait_for_name(ServiceEntry *entry) {
+    if (dbus_connect() < 0)
+        return -1;
+    if (entry->bus_slot) {
+        sd_bus_slot_unref(entry->bus_slot);
+        entry->bus_slot = NULL;
+    }
+    char match[320];
+    snprintf(match, sizeof(match),
+             "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',"
+             "member='NameOwnerChanged',arg0='%s'", entry->unit->bus_name);
+    if (sd_bus_add_match(bus_conn, &entry->bus_slot, match, on_name_owner_changed, entry) < 0)
+        return -1;
+    /* it may already be there (a restart, or a very quick service) */
+    sd_bus_creds *creds = NULL;
+    if (sd_bus_get_name_creds(bus_conn, entry->unit->bus_name, 0, &creds) >= 0) {
+        sd_bus_creds_unref(creds);
+        dbus_name_seen(entry);
+    }
+    return 0;
+}
+
+/* ---- WatchdogSec= ---------------------------------------------------------------- */
+
+static uint64_t watchdog_limit_usec(const Unit *unit) {
+    uint64_t v = 0;
+    if (!unit->watchdog_sec[0] || parse_timespan_usec(unit->watchdog_sec, &v) < 0 || v == UINT64_MAX)
+        return 0;
+    return v;
+}
+
+static int on_watchdog_timer(sd_event_source *s, uint64_t usec, void *userdata) {
+    (void)usec;
+    ServiceEntry *entry = userdata;
+    sd_event_source_unref(s);
+    entry->watchdog_timer = NULL;
+    if (entry->state != SERVICE_ACTIVE || entry->pid <= 0)
+        return 0;
+    fprintf(stderr, "[service_manager] Watchdog timeout (limit %" PRIu64 "us) for %s; sending SIGABRT\n",
+            entry->watchdog_usec, unit_name_or_unknown(entry->unit));
+    entry->watchdog_fired = 1;
+    kill(entry->pid, SIGABRT);
+    entry->kill_pgid = entry->pgid;
+    cancel_source(&entry->kill_timer);
+    uint64_t now;
+    if (event && sd_event_now(event, CLOCK_MONOTONIC, &now) >= 0 &&
+        sd_event_add_time(event, &entry->kill_timer, CLOCK_MONOTONIC,
+                          now + (uint64_t)stop_timeout_sec(entry->unit) * 1000000, 0, on_kill_timer, entry) < 0)
+        entry->kill_timer = NULL;
+    return 0;
+}
+
+static void watchdog_arm(ServiceEntry *entry) {
+    cancel_source(&entry->watchdog_timer);
+    if (!event || entry->watchdog_usec == 0)
+        return;
+    uint64_t now;
+    if (sd_event_now(event, CLOCK_MONOTONIC, &now) < 0 ||
+        sd_event_add_time(event, &entry->watchdog_timer, CLOCK_MONOTONIC, now + entry->watchdog_usec, 1000,
+                          on_watchdog_timer, entry) < 0)
+        entry->watchdog_timer = NULL;
+}
+
 static void start_complete(ServiceEntry *entry) {
+    entry->watchdog_usec = watchdog_limit_usec(entry->unit);
+    entry->watchdog_fired = 0;
     cancel_source(&entry->start_timer);
     entry->phase = PHASE_NONE;
     entry->state = SERVICE_ACTIVE;
+    watchdog_arm(entry);
     emit(entry, SERVICE_EVENT_STARTED);
 }
 
@@ -589,11 +718,14 @@ static int spawn_main(ServiceEntry *entry, ServiceKind kind) {
         return -1;
     }
 
+    logging_prepare(unit);
+    cgroup_prepare(unit);
     pid_t pid = fork();
     if (pid == 0) {
         if (pipefd[0] >= 0)
             close(pipefd[0]);
         setpgid(0, 0);   /* own process group, so stop/restart can signal the whole service */
+        cgroup_enter(unit);
         apply_unit_environment(unit);
         if (apply_unit_stdio(unit) < 0) {
             int err = errno;
@@ -635,8 +767,18 @@ static int spawn_main(ServiceEntry *entry, ServiceKind kind) {
             setenv("LISTEN_FDS", buf, 1);
             setenv("LISTEN_FDNAMES", listen_name_list, 1);
         }
-        if (kind == TYPE_NOTIFY && notify_path)
+        if ((kind == TYPE_NOTIFY || unit->watchdog_sec[0]) && notify_path)
             setenv("NOTIFY_SOCKET", notify_path, 1);
+        if (unit->watchdog_sec[0]) {
+            uint64_t wd = watchdog_limit_usec(unit);
+            if (wd) {
+                char wb[32];
+                snprintf(wb, sizeof(wb), "%" PRIu64, wd);
+                setenv("WATCHDOG_USEC", wb, 1);
+                snprintf(wb, sizeof(wb), "%d", (int)getpid());
+                setenv("WATCHDOG_PID", wb, 1);
+            }
+        }
         int err = exec_replace_process_flags(command, prefix.flags);
         if (pipefd[1] >= 0) {
             ssize_t w = write(pipefd[1], &err, sizeof(err));
@@ -889,6 +1031,12 @@ static void pre_done(void *ud, int failures) {
         entry->phase = PHASE_START_READY;      /* ready on READY=1 from the service */
         return;
     }
+    if (kind == TYPE_DBUS) {
+        entry->phase = PHASE_START_READY;      /* ready when BusName= appears on the bus */
+        if (dbus_wait_for_name(entry) < 0)
+            start_failed(entry, SYNTHETIC_FAILURE, "cannot watch the D-Bus name");
+        return;
+    }
     if (kind == TYPE_FORKING) {
         entry->phase = PHASE_START_READY;      /* ready when the parent has exited and the daemon is found */
         return;
@@ -982,6 +1130,7 @@ static void start_failed(ServiceEntry *entry, int status, const char *why) {
     entry->mark_failed = 1;
     entry->start_failure = 1;
     entry->last_status = status;
+    cancel_source(&entry->watchdog_timer);
     entry->state = SERVICE_STOPPING;
 
     if (entry->pid > 0) {
@@ -1042,6 +1191,13 @@ static void begin_stop_post(ServiceEntry *entry) {
 static void finalize(ServiceEntry *entry) {
     int was_start_failure = entry->start_failure;
     int user_stop = entry->stopping && !entry->start_failure;
+    int was_watchdog = entry->watchdog_fired;
+    entry->watchdog_fired = 0;
+    cancel_source(&entry->watchdog_timer);
+    if (entry->bus_slot) {
+        sd_bus_slot_unref(entry->bus_slot);
+        entry->bus_slot = NULL;
+    }
 
     cancel_seq(entry);
     cancel_source(&entry->start_timer);
@@ -1070,7 +1226,7 @@ static void finalize(ServiceEntry *entry) {
     int allow_restart = !entry->no_restart_once;
     entry->no_restart_once = 0;
     if (allow_restart && !user_stop && entry->phase == PHASE_NONE && entry->state != SERVICE_ACTIVE &&
-        !entry->restart_timer && restart_policy_allows(entry->unit, status))
+        !entry->restart_timer && restart_policy_allows(entry->unit, status, was_watchdog))
         schedule_restart(entry);
 
     exec_cleanup_runtime_directories(entry->unit, entry->restart_timer != NULL);
@@ -1130,6 +1286,7 @@ int service_manager_stop(Unit *unit) {
     cancel_source(&entry->start_timer);
     entry->pending_exit = 0;
     entry->stopping = 1;
+    cancel_source(&entry->watchdog_timer);
     entry->state = SERVICE_STOPPING;
     entry->phase = PHASE_STOP_PRE;
 
@@ -1173,6 +1330,10 @@ void service_manager_reap_status(pid_t pid, int status) {
             entry->last_status = status;
             if (service_kind(entry->unit) == TYPE_NOTIFY) {
                 start_failed(entry, status, "exited before sending READY=1");
+                return;
+            }
+            if (service_kind(entry->unit) == TYPE_DBUS) {
+                start_failed(entry, status, "exited before acquiring its BusName=");
                 return;
             }
             if (service_kind(entry->unit) == TYPE_FORKING) {
@@ -1414,6 +1575,9 @@ int service_manager_release(Unit *unit) {
 
     if (entry->kill_pgid > 0 && strcasecmp(unit->kill_mode, "process") != 0 && kill(-entry->kill_pgid, 0) == 0)
         kill(-entry->kill_pgid, SIGKILL);            /* leftovers of the instance's process group */
+    if (strcasecmp(unit->kill_mode, "process") != 0)
+        cgroup_kill(unit, SIGKILL);
+    cgroup_release(unit);
     cancel_seq(entry);
     cancel_source(&entry->start_timer);
     cancel_source(&entry->kill_timer);
@@ -1424,6 +1588,10 @@ int service_manager_release(Unit *unit) {
 }
 
 /* ---- sd_notify ------------------------------------------------------------------------ */
+
+static int accepts_notify(const Unit *unit) {
+    return strcasecmp(unit->type_name, "notify") == 0 || unit->watchdog_sec[0];
+}
 
 static int notify_sender_matches(const ServiceEntry *entry, pid_t sender) {
     const char *access = entry->unit->notify_access;
@@ -1440,7 +1608,7 @@ void service_manager_notify(pid_t sender, uid_t sender_uid, const char *message)
     ServiceEntry *entry = NULL;
     for (size_t i = 0; i < service_count; i++) {
         ServiceEntry *e = &service_table[i];
-        if (e->unit && strcasecmp(e->unit->type_name, "notify") == 0 && notify_sender_matches(e, sender)) {
+        if (e->unit && accepts_notify(e->unit) && notify_sender_matches(e, sender)) {
             entry = e;
             break;
         }
@@ -1494,6 +1662,22 @@ void service_manager_notify(pid_t sender, uid_t sender_uid, const char *message)
                 if (!is_our_child(entry->pid) && entry->state == SERVICE_ACTIVE)
                     arm_pid_poll(entry, 500);
                 fprintf(stderr, "[service_manager] %s: main PID is now %ld\n", unit_name_or_unknown(entry->unit), v);
+            }
+        } else if (strcmp(line, "WATCHDOG=1") == 0) {
+            if (entry->state == SERVICE_ACTIVE)
+                watchdog_arm(entry);
+        } else if (strcmp(line, "WATCHDOG=trigger") == 0) {
+            if (entry->state == SERVICE_ACTIVE) {
+                entry->watchdog_usec = 1;
+                watchdog_arm(entry);
+            }
+        } else if (strncmp(line, "WATCHDOG_USEC=", 14) == 0) {
+            char *end;
+            unsigned long long v = strtoull(line + 14, &end, 10);
+            if (*end == '\0' && v > 0) {
+                entry->watchdog_usec = v;
+                if (entry->state == SERVICE_ACTIVE)
+                    watchdog_arm(entry);
             }
         } else if (strncmp(line, "STATUS=", 7) == 0) {
             snprintf(entry->status_text, sizeof(entry->status_text), "%s", line + 7);
@@ -1665,7 +1849,9 @@ void service_manager_stop_all(void) {
         entry->stopping = 1;
         entry->phase = PHASE_STOP_WAIT;
         if (entry->pid > 0) {
-            entry->state = SERVICE_STOPPING;
+            cancel_source(&entry->watchdog_timer);
+        cancel_source(&entry->watchdog_timer);
+    entry->state = SERVICE_STOPPING;
             signal_entry(entry, SIGTERM);
         }
     }
@@ -1692,6 +1878,8 @@ void service_manager_stop_all(void) {
             signal_entry(entry, SIGKILL);
         else if (entry->kill_pgid > 0 && strcasecmp(entry->unit->kill_mode, "process") != 0)
             kill(-entry->kill_pgid, SIGKILL);     /* stragglers of an exited wrapper */
+        if (strcasecmp(entry->unit->kill_mode, "process") != 0)
+            cgroup_kill(entry->unit, SIGKILL);
         entry->pid = -1;
         entry->phase = PHASE_NONE;
         if (entry->state == SERVICE_STOPPING || entry->state == SERVICE_ACTIVE)

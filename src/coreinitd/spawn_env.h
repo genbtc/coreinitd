@@ -44,6 +44,9 @@ int apply_unit_environment(const Unit *unit);
  */
 int apply_unit_stdio(const Unit *unit);
 
+/* Base directory for a directory kind: 0 runtime, 1 state, 2 cache, 3 logs, 4 configuration. */
+int exec_directory_base(int kind, char *out, size_t len);
+
 /* Does the unit ask for a socket connection on its stdio? */
 int unit_stdio_wants_socket(const Unit *unit);
 

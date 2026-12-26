@@ -1,5 +1,5 @@
 project('coreinitd', 'c',
-  version : '0.30',
+  version : '0.31',
   default_options : ['warning_level=2', 'c_std=gnu11'])
 
 # Single source of truth for the version printed by `coreinitd --version`.
@@ -30,6 +30,10 @@ coreinitd_src = files(
   'src/coreinitd/dependency.c',
   'src/coreinitd/spawn_env.c',
   'src/coreinitd/condition.c',
+  'src/coreinitd/sandbox.c',
+  'src/coreinitd/cgroup.c',
+  'src/coreinitd/calendar.c',
+  'src/coreinitd/logging.c',
   'src/coreinitd/exec_hooks.c',
   'src/coreinitd/exec_seq.c',
   'src/coreinitd/job.c',
@@ -37,13 +41,13 @@ coreinitd_src = files(
   'src/coreinitd/enable.c',
   'src/coreinitd/control.c',
   'src/coreinitd/timerd.c',
-  'src/coreinitd/calendar.c',
   'src/helpers/parse_sec-to-int.c'
 )
 
 # Helper binaries (each has its own main())
 executable('get_unit_info', 'src/helpers/get_unit_info.c')
 executable('listen_fds',    'src/helpers/listen_fds.c', dependencies: libsd)
+bus_name_helper = executable('bus_name', 'src/helpers/bus_name.c', dependencies: libsd)
 notify_ready = executable('notify_ready',  'src/helpers/notify_ready.c', dependencies: libsd)
 executable('sandbox_launch','src/helpers/sandbox_launch.c')
 executable('example-daemon','src/helpers/example-daemon.c', 
@@ -95,6 +99,10 @@ service_manager_safety_test = executable('test-service-manager-safety',
   'src/coreinitd/dependency.c',
   'src/coreinitd/spawn_env.c',
   'src/coreinitd/condition.c',
+  'src/coreinitd/sandbox.c',
+  'src/coreinitd/cgroup.c',
+  'src/coreinitd/calendar.c',
+  'src/coreinitd/logging.c',
   'src/coreinitd/exec_hooks.c',
   'src/coreinitd/exec_seq.c',
   'src/coreinitd/job.c',
@@ -109,7 +117,12 @@ spawn_env_test = executable('test-spawn-env',
   'tests/test-spawn-env.c',
   'src/coreinitd/spawn_env.c',
   'src/coreinitd/condition.c',
-  include_directories: include_directories('src/coreinitd'))
+  'src/coreinitd/sandbox.c',
+  'src/coreinitd/cgroup.c',
+  'src/coreinitd/calendar.c',
+  'src/coreinitd/logging.c',
+  include_directories: include_directories('src/coreinitd'),
+  dependencies: libsd)
 
 test('spawn-env', spawn_env_test)
 
@@ -160,6 +173,11 @@ exec_hooks_test = executable('test-exec-hooks',
   'src/coreinitd/exec_hooks.c',
   'src/coreinitd/spawn_env.c',
   'src/coreinitd/condition.c',
+  'src/coreinitd/sandbox.c',
+  'src/coreinitd/cgroup.c',
+  'src/coreinitd/calendar.c',
+  'src/coreinitd/logging.c',
+  dependencies: libsd,
   include_directories: include_directories('src/coreinitd'))
 
 test('exec-hooks', exec_hooks_test)
@@ -185,6 +203,10 @@ control_test = executable('test-control',
   'src/coreinitd/dependency.c',
   'src/coreinitd/spawn_env.c',
   'src/coreinitd/condition.c',
+  'src/coreinitd/sandbox.c',
+  'src/coreinitd/cgroup.c',
+  'src/coreinitd/calendar.c',
+  'src/coreinitd/logging.c',
   'src/coreinitd/exec_hooks.c',
   'src/coreinitd/exec_seq.c',
   'src/coreinitd/job.c',
@@ -313,4 +335,37 @@ test('sockets',
   env: {'COREINITD_BIN': coreinitd.full_path()},
   workdir: meson.project_source_root(),
   timeout: 90,
+  depends: coreinitd)
+
+test('sandbox',
+  find_program('tests/test-sandbox.sh'),
+  env: {'COREINITD_BIN': coreinitd.full_path()},
+  workdir: meson.project_source_root(),
+  timeout: 90,
+  depends: coreinitd)
+
+test('logging',
+  find_program('tests/test-logging.sh'),
+  env: {'COREINITD_BIN': coreinitd.full_path()},
+  workdir: meson.project_source_root(),
+  timeout: 60,
+  depends: coreinitd)
+
+test('watchdog',
+  find_program('tests/test-watchdog.sh'),
+  env: {'COREINITD_BIN': coreinitd.full_path()},
+  workdir: meson.project_source_root(),
+  timeout: 60,
+  depends: coreinitd)
+test('dbus',
+  find_program('tests/test-dbus.sh'),
+  env: {'COREINITD_BIN': coreinitd.full_path()},
+  workdir: meson.project_source_root(),
+  timeout: 60,
+  depends: coreinitd)
+test('cgroup',
+  find_program('tests/test-cgroup.sh'),
+  env: {'COREINITD_BIN': coreinitd.full_path()},
+  workdir: meson.project_source_root(),
+  timeout: 60,
   depends: coreinitd)

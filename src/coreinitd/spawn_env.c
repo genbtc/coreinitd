@@ -1,5 +1,8 @@
 #define _GNU_SOURCE
 #include "spawn_env.h"
+#include "sandbox.h"
+#include "logging.h"
+#include <sys/mman.h>
 #include <ctype.h>
 #include <strings.h>
 #include <pwd.h>
@@ -282,6 +285,55 @@ static int open_stdio_path(const Unit *unit, const char *spec, int flags, int *f
     return 0;
 }
 
+/* StandardInput=data: StandardInputText= and StandardInputData= (base64) in an anonymous file. */
+static int b64_value(int c) {
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    return c == '+' ? 62 : c == '/' ? 63 : -1;
+}
+
+static int open_stdin_data(const Unit *unit, int *fd) {
+    int mfd = memfd_create("coreinitd-stdin", MFD_CLOEXEC);
+    if (mfd < 0) {
+        fprintf(stderr, "[spawn_env] %s: memfd_create: %s\n", unit->name, strerror(errno));
+        return -1;
+    }
+    for (size_t i = 0; i < unit->standard_input_text.count; i++) {
+        const char *t = unit->standard_input_text.values[i];
+        if (write(mfd, t, strlen(t)) < 0)
+            goto fail;
+    }
+    for (size_t i = 0; i < unit->standard_input_data.count; i++) {
+        const char *in = unit->standard_input_data.values[i];
+        unsigned char out[UNIT_VALUE_LEN];
+        size_t w = 0;
+        unsigned acc = 0;
+        int bits = 0;
+        for (; *in && *in != '='; in++) {
+            int v = b64_value((unsigned char)*in);
+            if (v < 0)
+                continue;
+            acc = (acc << 6) | (unsigned)v;
+            bits += 6;
+            if (bits >= 8 && w < sizeof(out)) {
+                bits -= 8;
+                out[w++] = (unsigned char)((acc >> bits) & 0xff);
+            }
+        }
+        if (write(mfd, out, w) < 0)
+            goto fail;
+    }
+    if (lseek(mfd, 0, SEEK_SET) < 0)
+        goto fail;
+    *fd = mfd;
+    return 0;
+fail:
+    fprintf(stderr, "[spawn_env] %s: StandardInput=data: %s\n", unit->name, strerror(errno));
+    close(mfd);
+    return -1;
+}
+
 /* Open the stream described by `spec`; *redirected = 1 if it differs from coreinitd's own. */
 static int open_stdio_target(const Unit *unit, const char *spec, int is_input, int conn, int *fd, int *owned,
                              int *redirected) {
@@ -311,6 +363,28 @@ static int open_stdio_target(const Unit *unit, const char *spec, int is_input, i
         *fd = open("/dev/null", is_input ? O_RDONLY | O_CLOEXEC : O_WRONLY | O_CLOEXEC);
         return *fd < 0 ? -1 : 0;
     }
+    if (!is_input && logging_spec_is_capture(spec)) {
+        int w = logging_child_fd(unit);
+        if (w >= 0) {
+            *fd = w;
+            *owned = 0;                               /* the capture pipe stays open for the next start */
+            return 0;
+        }
+        fprintf(stderr, "[spawn_env] %s: no capture pipe for %s=; inheriting coreinitd's output\n", unit->name, spec);
+        *owned = 0;
+        *redirected = 0;
+        *fd = -1;
+        return 0;
+    }
+    if (strcasecmp(spec, "tty") == 0) {
+        const char *tty = unit->tty_path[0] ? unit->tty_path : "/dev/console";
+        *fd = open(tty, O_RDWR | O_NOCTTY | O_CLOEXEC);
+        if (*fd < 0)
+            fprintf(stderr, "[spawn_env] %s: cannot open %s: %s\n", unit->name, tty, strerror(errno));
+        return *fd < 0 ? -1 : 0;
+    }
+    if (is_input && strcasecmp(spec, "data") == 0)
+        return open_stdin_data(unit, fd);
     if (is_input && strncasecmp(spec, "file:", 5) == 0)
         return open_stdio_path(unit, spec + 5, O_RDONLY, fd);
     if (!is_input && strncasecmp(spec, "file:", 5) == 0)
@@ -403,7 +477,7 @@ static const char *const dir_system_bases[5] = { "/run", "/var/lib", "/var/cache
 
 /* Base directory of a kind: system locations for root, XDG locations otherwise. COREINITD_DIR_PREFIX
  * (tests, containers) relocates the system locations under that prefix. Returns 0 or -1. */
-static int directory_base(int kind, char *out, size_t len) {
+int exec_directory_base(int kind, char *out, size_t len) {
     const char *prefix = getenv("COREINITD_DIR_PREFIX");
     if (prefix && *prefix)
         return snprintf(out, len, "%s%s", prefix, dir_system_bases[kind]) < (int)len ? 0 : -1;
@@ -689,7 +763,7 @@ static int setup_directories(const Unit *unit, const Identity *id) {
         if (!unit->directories[k][0])
             continue;
         char base[UNIT_VALUE_LEN];
-        if (directory_base(k, base, sizeof(base)) < 0) {
+        if (exec_directory_base(k, base, sizeof(base)) < 0) {
             EXEC_FAIL(unit, "no base directory for %sDirectory= (is XDG_RUNTIME_DIR/HOME set?)", unit_directory_kinds[k]);
             errno = ENOENT;
             return -1;
@@ -746,7 +820,7 @@ void exec_cleanup_runtime_directories(const Unit *unit, int restarting) {
         return;
 
     char base[UNIT_VALUE_LEN];
-    if (directory_base(0, base, sizeof(base)) < 0)
+    if (exec_directory_base(0, base, sizeof(base)) < 0)
         return;
     const char *list = unit->directories[0];
     char name[UNIT_VALUE_LEN];
@@ -850,6 +924,10 @@ int apply_unit_exec_context(const Unit *unit, unsigned flags) {
             return -1;
         }
     }
+
+    /* sandboxing: namespaces and mounts, the capability bounding set; both need the privileges we still have */
+    if (!privileged && (sandbox_apply_namespaces(unit) < 0 || sandbox_apply_privileges(unit) < 0))
+        return -1;
 
     /* drop privileges: groups, then gid, then uid */
     if (change_user || change_group || (!privileged && id.set_groups)) {

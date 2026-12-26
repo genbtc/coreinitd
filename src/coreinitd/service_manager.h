@@ -27,6 +27,7 @@ typedef enum {
 
 struct ExecSeq;
 struct sd_event_source;
+struct sd_bus_slot;
 
 typedef struct ServiceEntry {
     Unit *unit;
@@ -54,6 +55,10 @@ typedef struct ServiceEntry {
     struct sd_event_source *start_timer;    /* TimeoutStartSec= */
     struct sd_event_source *kill_timer;     /* SIGKILL after TimeoutStopSec= */
     struct sd_event_source *restart_timer;  /* Restart= delay */
+    struct sd_event_source *watchdog_timer; /* WatchdogSec= */
+    uint64_t watchdog_usec;                 /* current limit (WATCHDOG_USEC= may change it), 0 = off */
+    struct sd_bus_slot *bus_slot;           /* Type=dbus: NameOwnerChanged match */
+    int watchdog_fired;                     /* the process is being killed for missing its watchdog */
     struct sd_event_source *pid_timer;      /* Type=forking: PIDFile= retry / liveness poll */
 } ServiceEntry;
 

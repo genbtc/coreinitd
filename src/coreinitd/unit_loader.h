@@ -110,6 +110,22 @@ typedef struct {
     int memory_deny_write_execute_set;
     int no_new_privileges;
     int no_new_privileges_set;
+    /* sandboxing (sandbox.c) */
+    int private_tmp, private_devices, private_network;
+    int protect_kernel_tunables, protect_control_groups;
+    char protect_system[16];        /* no|yes|full|strict */
+    char protect_home[16];          /* no|yes|read-only|tmpfs */
+    UnitStringList read_write_paths, read_only_paths, inaccessible_paths;
+    UnitStringList capability_bounding_set;
+    int capability_bounding_set_assigned;
+    /* logging (logging.c) and stdin data */
+    char watchdog_sec[32];          /* WatchdogSec= */
+    char memory_max[32], memory_high[32], cpu_quota[16], cpu_weight[16], tasks_max[16];   /* cgroup limits */
+    char syslog_identifier[64], syslog_level[16], syslog_facility[16], log_level_max[16];
+    int syslog_level_prefix_no;     /* SyslogLevelPrefix=no */
+    char tty_path[128];
+    UnitStringList standard_input_text;   /* StandardInputText=: one line per assignment (unescaped) */
+    UnitStringList standard_input_data;   /* StandardInputData=: base64 chunks */
     char system_call_architectures[64];
 
     // For Socket units

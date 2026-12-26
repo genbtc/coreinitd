@@ -1,4 +1,5 @@
 #include "exec_hooks.h"
+#include "logging.h"
 #include "spawn_env.h"
 
 #include <ctype.h>
@@ -325,6 +326,7 @@ static void set_ctx_env(const ExecContext *ctx) {
 }
 
 pid_t exec_spawn_command(const Unit *unit, const char *command, const ExecContext *ctx) {
+    logging_prepare(unit);
     pid_t pid = fork();
     if (pid < 0) {
         perror("[exec_hooks] fork");
