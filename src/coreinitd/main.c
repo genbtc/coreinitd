@@ -16,6 +16,7 @@
 #include "enable.h"
 #include "dependency.h"
 #include "config.h"
+#include "unit_paths.h"
 
 #ifndef PROJECT_VERSION
 #define PROJECT_VERSION "unknown"
@@ -45,6 +46,7 @@ typedef struct {
     int no_timers;
     int run_for_sec;
     int timer_fires;
+    UnitMode mode;          /* --user / --system: search path instead of the configured unit_dir */
 } CoreinitdCliOptions;
 
 #include "service_manager.h"
@@ -106,6 +108,9 @@ static void print_help(const char *argv0) {
     printf("  -V, --version              Show version and exit\n");
     printf("  -c, --config PATH          Read config from PATH (default: %s or COREINITD_CONFIG)\n", COREINITD_DEFAULT_CONFIG_PATH);
     printf("  -u, --unit-dir DIR         Override the configured unit directory\n");
+    printf("      --user                 Per-user manager: search $XDG_CONFIG_HOME/coreinitd/user, .../systemd/user,\n");
+    printf("                             /etc/coreinitd/user, /etc/systemd/user, /usr/lib/coreinitd/user (first match wins)\n");
+    printf("      --system               System manager: search /etc/coreinitd/system, /usr/lib/coreinitd/system\n");
     printf("      --target NAME          Start only NAME (e.g. default.target) and what it pulls in;\n");
     printf("                             without it every unit is started (unless a default.target file exists)\n");
     printf("      --drop-in DIR          Load extra unit snippets from DIR after the main unit dir\n");
@@ -125,11 +130,12 @@ static void print_help(const char *argv0) {
     printf("                             (default: $COREINITD_SOCKET, $XDG_RUNTIME_DIR/coreinitd/control.sock,\n");
     printf("                              /run/coreinitd/control.sock for root)\n\n");
     printf("Commands (talk to the running daemon; exit code 3 = not active / daemon not running):\n");
-    printf("  start UNIT                 Start a service\n");
+    printf("  start UNIT                 Start a service (or open a socket / schedule a timer)\n");
     printf("  stop UNIT                  Stop a service (SIGTERM, then SIGKILL after TimeoutStopSec=)\n");
     printf("  restart UNIT               Stop and start a service\n");
     printf("  reload UNIT                Run the service's ExecReload= commands\n");
     printf("  status [UNIT]              Show one unit, or a table of all units\n");
+    printf("  daemon-reload              Re-read the unit files (changed units are updated in place)\n");
     printf("  set-environment VAR=VALUE...   Set variables in the manager environment\n");
     printf("  unset-environment VAR...       Remove variables from the manager environment\n");
     printf("  show-environment               Print the manager environment\n\n");
@@ -137,7 +143,7 @@ static void print_help(const char *argv0) {
     printf("  cat UNIT, verify UNIT, reload,\n");
     printf("  daemon --foreground, --log-level LEVEL, --pid-file PATH, --state-dir DIR,\n");
     printf("  timer trigger UNIT, timer list, socket list, socket fdinfo UNIT,\n");
-    printf("  --user/--system, --root DIR, --set KEY=VALUE, --drop-in DIR, --dry-run.\n");
+    printf("  --root DIR, --set KEY=VALUE, --dry-run.\n");
 }
 
 static void print_version(void) {
@@ -212,6 +218,10 @@ static int parse_cli(int argc, char **argv, CoreinitdCliOptions *opts) {
             opts->list_verbs = 1;
         } else if (strcmp(arg, "-v") == 0 || strcmp(arg, "--verbose") == 0) {
             opts->verbose = 1;
+        } else if (strcmp(arg, "--user") == 0) {
+            opts->mode = UNIT_MODE_USER;
+        } else if (strcmp(arg, "--system") == 0) {
+            opts->mode = UNIT_MODE_SYSTEM;
         } else if (strcmp(arg, "--no-services") == 0) {
             opts->no_services = 1;
         } else if (strcmp(arg, "--no-sockets") == 0) {
@@ -392,8 +402,16 @@ static int schedule_run_for_timeout(int seconds) {
     return 0;
 }
 
-static int load_units_from_dir(const char *dir, const char *label) {
+/* The unit set being filled by the scan functions below (the live table, or a scratch copy for reload). */
+static char search_dirs[UNIT_DIRS_MAX][UNIT_PATH_MAX];
+static size_t search_count = 0;
+static Unit *scan_units = NULL;
+static size_t scan_count = 0;
+
+static int load_units_from_dir(const char *dir, const char *label, int search_path) {
     DIR *d = opendir(dir);
+    if (!d && search_path && errno == ENOENT)
+        return 0;                                     /* an optional search-path directory */
     if (!d) {
         fprintf(stderr, "[coreinitd] Failed to open %s unit directory %s: %s\n",
                 label, dir, strerror(errno));
@@ -413,17 +431,29 @@ static int load_units_from_dir(const char *dir, const char *label) {
         }
         if (!is_unit_file) continue;
 
-        if (unit_count >= config.max_units) {
+        if (scan_count >= config.max_units) {
             fprintf(stderr, "[coreinitd] Unit limit reached (%zu)\n", config.max_units);
             break;
+        }
+
+        /* In a search path the first directory with a unit of this name wins. */
+        int shadowed = 0;
+        for (size_t k = 0; search_path && k < scan_count; k++) {
+            const char *sl = strrchr(scan_units[k].name, '/');
+            if (strcmp(sl ? sl + 1 : scan_units[k].name, ent->d_name) == 0)
+                shadowed = 1;
+        }
+        if (shadowed) {
+            fprintf(stderr, "[coreinitd] %s in %s is shadowed by an earlier directory\n", ent->d_name, dir);
+            continue;
         }
 
         char path[512];
         snprintf(path, sizeof(path), "%s/%s", dir, ent->d_name);
         const char *type_str = "unknown";
 
-        if (load_unit(path, &loaded_units[unit_count]) == 0) {
-            switch (loaded_units[unit_count].type) {
+        if (load_unit(path, &scan_units[scan_count]) == 0) {
+            switch (scan_units[scan_count].type) {
                 case UNIT_SERVICE: type_str = "service"; break;
                 case UNIT_SOCKET: type_str = "socket "; break;
                 case UNIT_TIMER: type_str = "timer  "; break;
@@ -433,8 +463,8 @@ static int load_units_from_dir(const char *dir, const char *label) {
             char target[256];
             fprintf(stderr, "[coreinitd] Loaded %s %s unit: %s → %s\n",
                 label, type_str, ent->d_name,
-                unit_activation_target(&loaded_units[unit_count], target, sizeof(target)));
-            unit_count++;
+                unit_activation_target(&scan_units[scan_count], target, sizeof(target)));
+            scan_count++;
         } else {
             fprintf(stderr, "[coreinitd] Failed to load %s unit %s\n", label, ent->d_name);
         }
@@ -479,21 +509,21 @@ static void add_builtin_targets(const char *requested) {
 
     for (size_t b = 0; builtin[b]; b++) {
         const char *name = builtin[b];
-        if (dependency_find(loaded_units, unit_count, name))
+        if (dependency_find(scan_units, scan_count, name))
             continue;                                   /* a unit file defines it */
 
         int referenced = requested && strcmp(requested, name) == 0;
         /* ...or a .wants/.requires directory for it exists (handled by the caller via --target / enable) */
-        for (size_t i = 0; i < unit_count && !referenced; i++)
-            referenced = unit_mentions(&loaded_units[i], name);
+        for (size_t i = 0; i < scan_count && !referenced; i++)
+            referenced = unit_mentions(&scan_units[i], name);
         if (!referenced)
             continue;
 
-        if (unit_count >= config.max_units || unit_count >= COREINITD_MAX_UNITS_CAPACITY) {
+        if (scan_count >= config.max_units || scan_count >= COREINITD_MAX_UNITS_CAPACITY) {
             fprintf(stderr, "[coreinitd] No room for built-in target %s (unit limit)\n", name);
             continue;
         }
-        Unit *u = &loaded_units[unit_count++];
+        Unit *u = &scan_units[scan_count++];
         memset(u, 0, sizeof(*u));
         u->type = UNIT_TARGET;
         snprintf(u->name, sizeof(u->name), BUILTIN_PREFIX "%s", name);
@@ -528,26 +558,210 @@ static void load_dependency_dir(Unit *u, const char *dir, int strong) {
 }
 
 static void load_dependency_dirs(const char *drop_in_dir) {
-    for (size_t i = 0; i < unit_count; i++) {
+    for (size_t i = 0; i < scan_count; i++) {
         for (int strong = 0; strong < 2; strong++) {
-            load_dependency_dir(&loaded_units[i], config.unit_dir, strong);
+            for (size_t k = 0; k < search_count; k++)
+                load_dependency_dir(&scan_units[i], search_dirs[k], strong);
             if (drop_in_dir && drop_in_dir[0])
-                load_dependency_dir(&loaded_units[i], drop_in_dir, strong);
+                load_dependency_dir(&scan_units[i], drop_in_dir, strong);
         }
     }
 }
 
+static int load_all_units_into(Unit *dest, size_t *count, const char *drop_in_dir, const char *requested_target) {
+    scan_units = dest;
+    scan_count = 0;
+
+    int rc = 0;
+    for (size_t k = 0; k < search_count && rc == 0; k++)
+        if (load_units_from_dir(search_dirs[k], "main", search_count > 1) < 0)
+            rc = -1;
+    if (rc == 0 && drop_in_dir && drop_in_dir[0] && load_units_from_dir(drop_in_dir, "drop-in", 0) < 0)
+        rc = -1;
+
+    if (rc == 0) {
+        add_builtin_targets(requested_target);
+        load_dependency_dirs(drop_in_dir);
+    }
+    *count = scan_count;
+    return rc;
+}
+
 static int load_all_units(const char *drop_in_dir, const char *requested_target) {
-    unit_count = 0;
+    int rc = load_all_units_into(loaded_units, &unit_count, drop_in_dir, requested_target);
+    for (size_t i = unit_count; i < COREINITD_MAX_UNITS_CAPACITY; i++)
+        loaded_units[i].type = UNIT_UNKNOWN;      /* free slots, filled by daemon-reload */
+    return rc;
+}
 
-    if (load_units_from_dir(config.unit_dir, "main") < 0)
+
+/* ---- daemon-reload ------------------------------------------------------------------------ */
+
+static const char *reload_drop_in = NULL;
+static const char *reload_target = NULL;
+static int reload_sockets = 1, reload_timers = 1;
+
+static const char *base_of(const char *name) {
+    const char *slash = strrchr(name, '/');
+    return slash ? slash + 1 : name;
+}
+
+static void clear_slot(Unit *u) {
+    memset(u, 0, sizeof(*u));
+    u->type = UNIT_UNKNOWN;
+}
+
+/*
+ * Re-read the unit files and bring the live table in line with them, without moving any Unit
+ * (services, jobs, sockets and timers all hold pointers into the table):
+ *   - a changed unit is overwritten in place; a running service keeps running and uses the new
+ *     definition for its next start (and its stop commands), like systemd;
+ *   - a new unit takes a free slot; new sockets and timers start right away;
+ *   - a unit whose file is gone is dropped unless it is still running.
+ * A changed socket or timer that was active is restarted so it picks up the new settings.
+ */
+static int reload_units(char *msg, size_t len) {
+    Unit *fresh = calloc(COREINITD_MAX_UNITS_CAPACITY, sizeof(*fresh));
+    unsigned char *used = calloc(COREINITD_MAX_UNITS_CAPACITY, 1);
+    if (!fresh || !used) {
+        free(fresh);
+        free(used);
+        snprintf(msg, len, "daemon-reload: out of memory\n");
+        return 1;
+    }
+    size_t fresh_count = 0;
+    if (load_all_units_into(fresh, &fresh_count, reload_drop_in, reload_target) < 0) {
+        free(fresh);
+        free(used);
+        snprintf(msg, len, "daemon-reload: cannot read the unit directory %s; nothing changed\n", config.unit_dir);
+        return 1;
+    }
+
+    int changed = 0, added = 0, removed = 0, kept = 0, unchanged = 0;
+    char stale[256] = "";
+
+    for (size_t i = 0; i < unit_count; i++) {
+        Unit *old = &loaded_units[i];
+        if (!old->name[0] || old->type == UNIT_UNKNOWN)
+            continue;
+
+        size_t j = 0;
+        for (; j < fresh_count; j++)
+            if (!used[j] && fresh[j].type == old->type && strcmp(base_of(fresh[j].name), base_of(old->name)) == 0)
+                break;
+
+        if (j < fresh_count) {
+            used[j] = 1;
+            fresh[j].target_active = old->target_active;       /* runtime state, not configuration */
+            fresh[j].instance = old->instance;
+            if (memcmp(old, &fresh[j], sizeof(*old)) == 0) {
+                unchanged++;
+                continue;
+            }
+            int sock_on = old->type == UNIT_SOCKET && socket_activation_is_listening(old);
+            int timer_on = old->type == UNIT_TIMER && timerd_is_active(old);
+            if (sock_on)
+                socket_activation_stop_unit(old);
+            if (timer_on)
+                timerd_stop_unit(old);
+            memcpy(old, &fresh[j], sizeof(*old));
+            if (sock_on)
+                socket_activation_start_unit(old);
+            if (timer_on)
+                timerd_start_unit(old);
+            if (old->type == UNIT_SERVICE && service_manager_is_busy(old) && strlen(stale) < 150) {
+                strncat(stale, stale[0] ? ", " : "", sizeof(stale) - strlen(stale) - 1);
+                strncat(stale, base_of(old->name), sizeof(stale) - strlen(stale) - 1);
+            }
+            fprintf(stderr, "[coreinitd] Reloaded %s\n", old->name);
+            changed++;
+            continue;
+        }
+
+        /* the file is gone */
+        if (old->type == UNIT_SERVICE) {
+            if (job_unit_in_use(old) || service_manager_release(old) < 0) {
+                fprintf(stderr, "[coreinitd] %s has no unit file any more but is still running; kept\n", old->name);
+                kept++;
+                continue;
+            }
+        } else if (old->type == UNIT_SOCKET) {
+            socket_activation_stop_unit(old);
+        } else if (old->type == UNIT_TIMER) {
+            timerd_stop_unit(old);
+        }
+        fprintf(stderr, "[coreinitd] Removed %s (no unit file)\n", old->name);
+        clear_slot(old);
+        removed++;
+    }
+
+    size_t live = 0;
+    for (size_t i = 0; i < COREINITD_MAX_UNITS_CAPACITY; i++)
+        if (loaded_units[i].name[0])
+            live++;
+
+    for (size_t j = 0; j < fresh_count; j++) {
+        if (used[j])
+            continue;
+        if (live >= config.max_units) {
+            fprintf(stderr, "[coreinitd] Unit limit reached (%zu); %s not loaded\n", config.max_units, fresh[j].name);
+            continue;
+        }
+        size_t slot = 0;
+        while (slot < COREINITD_MAX_UNITS_CAPACITY && loaded_units[slot].name[0])
+            slot++;
+        if (slot >= COREINITD_MAX_UNITS_CAPACITY)
+            break;
+        Unit *u = &loaded_units[slot];
+        memcpy(u, &fresh[j], sizeof(*u));
+        if (slot >= unit_count)
+            unit_count = slot + 1;
+        live++;
+        added++;
+        fprintf(stderr, "[coreinitd] Loaded new %s\n", u->name);
+        if (u->type == UNIT_SOCKET && reload_sockets)
+            socket_activation_start_unit(u);
+        else if (u->type == UNIT_TIMER && reload_timers)
+            timerd_start_unit(u);
+    }
+
+    free(fresh);
+    free(used);
+    int n = snprintf(msg, len, "Reloaded: %d changed, %d added, %d removed, %d unchanged", changed, added, removed, unchanged);
+    if (kept && n > 0 && (size_t)n < len)
+        n += snprintf(msg + n, len - (size_t)n, ", %d kept (still running)", kept);
+    if (stale[0] && n > 0 && (size_t)n < len)
+        n += snprintf(msg + n, len - (size_t)n, "\nRunning services use the new settings after their next restart: %s", stale);
+    if (n > 0 && (size_t)n < len - 1)
+        snprintf(msg + n, len - (size_t)n, "\n");
+    return 0;
+}
+
+/* Load the config (the per-user file in --user mode, if there is one) and work out the unit search path. */
+static int setup_config_and_dirs(const CoreinitdCliOptions *cli) {
+    char user_conf[UNIT_PATH_MAX];
+    const char *config_path = cli->config_path;
+    if (!config_path && !getenv("COREINITD_CONFIG") && cli->mode == UNIT_MODE_USER) {
+        if (unit_paths_user_config(user_conf, sizeof(user_conf)))
+            config_path = user_conf;
+        else {
+            coreinitd_config_defaults(&config);      /* no ./etc/coreinitd.conf for a per-user manager */
+            config_path = NULL;
+        }
+        if (config_path && coreinitd_config_load(config_path, &config) < 0)
+            return -1;
+    } else if (!config_path && cli->mode == UNIT_MODE_SYSTEM && !getenv("COREINITD_CONFIG") &&
+               access("/etc/coreinitd/coreinitd.conf", R_OK) == 0) {
+        if (coreinitd_config_load("/etc/coreinitd/coreinitd.conf", &config) < 0)
+            return -1;
+    } else if (!config_path && cli->mode != UNIT_MODE_CONFIG && !getenv("COREINITD_CONFIG")) {
+        coreinitd_config_defaults(&config);
+    } else if (coreinitd_config_load(config_path ? config_path : coreinitd_config_path(), &config) < 0) {
         return -1;
-
-    if (drop_in_dir && drop_in_dir[0] && load_units_from_dir(drop_in_dir, "drop-in") < 0)
-        return -1;
-
-    add_builtin_targets(requested_target);
-    load_dependency_dirs(drop_in_dir);
+    }
+    search_count = unit_paths_build(cli->mode, cli->unit_dir_override, config.unit_dir, search_dirs, UNIT_DIRS_MAX);
+    if (search_count > 0)
+        snprintf(config.unit_dir, sizeof(config.unit_dir), "%s", search_dirs[0]);
     return 0;
 }
 
@@ -566,12 +780,21 @@ int main(int argc, char **argv) {
 
     if (cli.cmd_argc > 0 && enable_is_verb(cli.cmd_argv[0])) {
         /* Offline verbs: they edit the unit directory, no daemon needed. */
-        const char *config_path = cli.config_path ? cli.config_path : coreinitd_config_path();
-        if (coreinitd_config_load(config_path, &config) < 0)
+        if (setup_config_and_dirs(&cli) < 0)
             return 1;
-        if (cli.unit_dir_override)
-            snprintf(config.unit_dir, sizeof(config.unit_dir), "%s", cli.unit_dir_override);
-        return enable_command(config.unit_dir, cli.cmd_argc, cli.cmd_argv);
+        /* write the links next to the first named unit file, else into the first directory */
+        const char *dir = search_dirs[0];
+        for (int i = 1; i < cli.cmd_argc; i++) {
+            char file[300];
+            const char *a = cli.cmd_argv[i];
+            snprintf(file, sizeof(file), "%s%s", a, strrchr(a, '.') ? "" : ".service");
+            const char *found = unit_paths_find(search_dirs, search_count, file);
+            if (found) {
+                dir = found;
+                break;
+            }
+        }
+        return enable_command(dir, cli.cmd_argc, cli.cmd_argv);
     }
 
     if (cli.cmd_argc > 0)
@@ -581,14 +804,13 @@ int main(int argc, char **argv) {
 
     fprintf(stderr, "[coreinitd-main] Starting...\n");
 
-    const char *config_path = cli.config_path ? cli.config_path : coreinitd_config_path();
-    if (coreinitd_config_load(config_path, &config) < 0)
+    if (setup_config_and_dirs(&cli) < 0)
         return 1;
-    if (cli.unit_dir_override)
-        snprintf(config.unit_dir, sizeof(config.unit_dir), "%s", cli.unit_dir_override);
     coreinitd_config_set_active(&config);
     fprintf(stderr, "[coreinitd-main] Config: UNIT_DIR=%s MAX_UNITS=%zu MAX_SERVICES=%zu MAX_SOCKETS=%zu\n",
             config.unit_dir, config.max_units, config.max_services, config.max_sockets);
+    for (size_t k = 1; k < search_count; k++)
+        fprintf(stderr, "[coreinitd-main] Also searching %s\n", search_dirs[k]);
 
     // Parses and loads .service, .socket, .timer files
     if (load_all_units(cli.drop_in_dir, cli.boot_target) < 0)
@@ -623,7 +845,13 @@ int main(int argc, char **argv) {
     // Socket- and timer-bound services are launched on demand by their activator.
     // Services are started in dependency order (After=/Before=), and anything they
     // Require=/Want= is pulled in even if it would otherwise be socket-activated.
-    service_manager_set_registry(loaded_units, unit_count, unit_count + COREINITD_MAX_INSTANCES);
+    service_manager_set_registry(loaded_units, COREINITD_MAX_UNITS_CAPACITY,
+                                 COREINITD_MAX_UNITS_CAPACITY + COREINITD_MAX_INSTANCES);
+    reload_drop_in = cli.drop_in_dir;
+    reload_target = cli.boot_target;
+    reload_sockets = !cli.no_sockets;
+    reload_timers = !cli.no_timers;
+    control_set_reload_handler(reload_units);
     service_manager_set_exit_handler(event_loop_request_shutdown);
     Unit *start_roots[COREINITD_MAX_UNITS_CAPACITY];
     size_t root_count = 0;
@@ -676,11 +904,11 @@ int main(int argc, char **argv) {
 
     // Initialize socket activation
     if (!cli.no_sockets)
-        socket_activation_start(event, loaded_units, unit_count);
+        socket_activation_start(event, loaded_units, COREINITD_MAX_UNITS_CAPACITY);
 
     // Initialize timer activation (integrated into main event loop, not external process)
     if (!cli.no_timers)
-        timerd_start(event, loaded_units, unit_count);
+        timerd_start(event, loaded_units, COREINITD_MAX_UNITS_CAPACITY);
 
     // Control socket for `coreinitd start|stop|restart|status|set-environment ...`.
     // Not fatal if it cannot be opened (e.g. another daemon owns the socket).

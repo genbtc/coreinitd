@@ -917,6 +917,136 @@ static void remove_symlinks(const Unit *u) {
     }
 }
 
+static int socket_slot(void) {
+    for (size_t i = 0; i < socket_count; i++)
+        if (!sockets[i].unit)
+            return (int)i;
+    return -1;
+}
+
+/* Open the listeners of one socket unit. Returns the number that are now listening. */
+int socket_activation_start_unit(Unit *u) {
+    const CoreinitdConfig *config = coreinitd_config_get();
+    if (!u || u->type != UNIT_SOCKET || !event_for_timers)
+        return 0;
+    if (socket_activation_is_listening(u))
+        return 0;
+
+    fprintf(stderr, "[socket_activation] Preparing socket unit %s (%zu listener(s)) Accept=%s\n",
+            u->name, u->listens.count, u->accept ? "yes" : "no");
+
+    if (u->listens.count == 0) {
+        fprintf(stderr, "[socket_activation] Socket unit %s has no Listen*= address, skipping\n", u->name);
+        return 0;
+    }
+
+    /* ExecStartPre= of a socket unit runs once, before the socket is created. It blocks
+     * the event loop while it runs. */
+    if (u->exec_start_pre.count > 0 &&
+        exec_run_list(u, &u->exec_start_pre, "ExecStartPre", 90, 1, NULL) > 0) {
+        fprintf(stderr, "[socket_activation] ExecStartPre of %s failed; not listening\n", u->name);
+        return 0;
+    }
+
+    Unit *service = find_matching_service(u, all_units, unit_total);
+    char fd_name[64];
+    if (u->file_descriptor_name[0]) {
+        snprintf(fd_name, sizeof(fd_name), "%s", u->file_descriptor_name);
+    } else {
+        snprintf(fd_name, sizeof(fd_name), "%s", unit_basename(u->name));
+        char *ext = strrchr(fd_name, '.');
+        if (ext)
+            *ext = '\0';
+    }
+
+    int listening = 0;
+    char first_path[256] = "";
+    for (size_t k = 0; k < u->listens.count; k++) {
+        int slot = socket_slot();
+        if (slot < 0) {
+            if (socket_count >= config->max_sockets || socket_count >= COREINITD_MAX_SOCKETS_CAPACITY) {
+                fprintf(stderr, "[socket_activation] Socket limit reached (%zu)\n", config->max_sockets);
+                break;
+            }
+            slot = (int)socket_count;
+        }
+        SocketActivation *sa = &sockets[slot];
+        memset(sa, 0, sizeof(*sa));
+        sa->fd = -1;
+        sa->unit = u;
+
+        int fd = open_listener(u, u->listens.values[k], sa);
+        if (fd < 0) {
+            sa->unit = NULL;
+            continue;
+        }
+        sa->fd = fd;
+        sa->service = service;
+        snprintf(sa->fd_name, sizeof(sa->fd_name), "%s", fd_name);
+        if (u->accept && !can_accept(sa))
+            fprintf(stderr, "[socket_activation] %s: Accept=yes only applies to stream and sequential packet "
+                            "sockets; %s is activated normally\n", u->name, sa->address);
+
+        int r = sd_event_add_io(event_for_timers, &sa->event_source, fd, EPOLLIN, on_socket_event, sa);
+        if (r < 0) {
+            fprintf(stderr, "[socket_activation] Failed to add socket event source for %s fd=%d: %s\n",
+                    u->name, fd, strerror(-r));
+            close(fd);
+            if (sa->path_based && sa->remove_node)
+                unlink(sa->address);
+            sa->fd = -1;
+            sa->unit = NULL;
+            continue;
+        }
+
+        fprintf(stderr, "[socket_activation] Listening on %s socket %s (%s, fd=%d)\n",
+                kind_name(sa), sa->address, u->name, fd);
+        if (sa->path_based && !first_path[0])
+            snprintf(first_path, sizeof(first_path), "%s", sa->address);
+        if ((size_t)slot == socket_count)
+            socket_count++;
+        listening++;
+    }
+
+    if (!listening)
+        return 0;
+    if (first_path[0])
+        create_symlinks(u, first_path);
+
+    /* The socket is listening: now run ExecStartPost= (e.g. set-environment). */
+    exec_run_start_post(u);
+    return listening;
+}
+
+/* Close the listeners of one socket unit (ExecStopPost=, symlinks). Returns how many were closed. */
+int socket_activation_stop_unit(Unit *u) {
+    int closed = 0;
+    for (size_t i = 0; u && i < socket_count; i++) {
+        SocketActivation *sa = &sockets[i];
+        if (sa->unit != u)
+            continue;
+        if (sa->rearm_timer)
+            sa->rearm_timer = sd_event_source_unref(sa->rearm_timer);
+        if (sa->event_source)
+            sa->event_source = sd_event_source_unref(sa->event_source);
+        if (sa->fd >= 0)
+            close(sa->fd);
+        if (sa->path_based && sa->remove_node && sa->address[0] && unlink(sa->address) == 0)
+            fprintf(stderr, "[socket_activation] Removed socket path %s\n", sa->address);
+        memset(sa, 0, sizeof(*sa));
+        sa->fd = -1;
+        closed++;
+    }
+    if (closed) {
+        if (u->remove_on_stop)
+            remove_symlinks(u);
+        if (u->exec_stop_post.count > 0)
+            exec_run_list(u, &u->exec_stop_post, "ExecStopPost", 10, 0, NULL);
+        fprintf(stderr, "[socket_activation] Stopped %s (%d listener(s))\n", u->name, closed);
+    }
+    return closed;
+}
+
 int socket_activation_start(sd_event *event, Unit *units, size_t unit_count) {
     if (!event || !units) {
         fprintf(stderr, "[socket_activation] Invalid start arguments: event=%p units=%p count=%zu\n",
@@ -924,7 +1054,6 @@ int socket_activation_start(sd_event *event, Unit *units, size_t unit_count) {
         return -1;
     }
 
-    const CoreinitdConfig *config = coreinitd_config_get();
     all_units = units;
     unit_total = unit_count;
     event_for_timers = event;
@@ -935,89 +1064,9 @@ int socket_activation_start(sd_event *event, Unit *units, size_t unit_count) {
     fprintf(stderr, "[socket_activation] Scanning %zu loaded unit(s) for socket activation\n",
             unit_count);
 
-    for (size_t i = 0; i < unit_count; i++) {
-        Unit *u = &units[i];
-        if (u->type != UNIT_SOCKET) continue;
-
-        fprintf(stderr, "[socket_activation] Preparing socket unit %s (%zu listener(s)) Accept=%s\n",
-                u->name, u->listens.count, u->accept ? "yes" : "no");
-
-        if (u->listens.count == 0) {
-            fprintf(stderr, "[socket_activation] Socket unit %s has no Listen*= address, skipping\n", u->name);
-            continue;
-        }
-
-        /* ExecStartPre= of a socket unit runs once, before the socket is created. It blocks
-         * startup while it runs (this happens before the event loop serves anything). */
-        if (u->exec_start_pre.count > 0 &&
-            exec_run_list(u, &u->exec_start_pre, "ExecStartPre", 90, 1, NULL) > 0) {
-            fprintf(stderr, "[socket_activation] ExecStartPre of %s failed; not listening\n", u->name);
-            continue;
-        }
-
-        Unit *service = find_matching_service(u, units, unit_count);
-        char fd_name[64];
-        if (u->file_descriptor_name[0]) {
-            snprintf(fd_name, sizeof(fd_name), "%s", u->file_descriptor_name);
-        } else {
-            snprintf(fd_name, sizeof(fd_name), "%s", unit_basename(u->name));
-            char *ext = strrchr(fd_name, '.');
-            if (ext)
-                *ext = '\0';
-        }
-
-        int listening = 0;
-        char first_path[256] = "";
-        for (size_t k = 0; k < u->listens.count; k++) {
-            if (socket_count >= config->max_sockets || socket_count >= COREINITD_MAX_SOCKETS_CAPACITY) {
-                fprintf(stderr, "[socket_activation] Socket limit reached (%zu)\n", config->max_sockets);
-                break;
-            }
-            SocketActivation *sa = &sockets[socket_count];
-            memset(sa, 0, sizeof(*sa));
-            sa->fd = -1;
-            sa->unit = u;
-
-            int fd = open_listener(u, u->listens.values[k], sa);
-            if (fd < 0) {
-                sa->unit = NULL;
-                continue;
-            }
-            sa->fd = fd;
-            sa->service = service;
-            snprintf(sa->fd_name, sizeof(sa->fd_name), "%s", fd_name);
-            if (u->accept && !can_accept(sa))
-                fprintf(stderr, "[socket_activation] %s: Accept=yes only applies to stream and sequential packet "
-                                "sockets; %s is activated normally\n", u->name, sa->address);
-
-            int r = sd_event_add_io(event, &sa->event_source, fd, EPOLLIN, on_socket_event, sa);
-            if (r < 0) {
-                fprintf(stderr, "[socket_activation] Failed to add socket event source for %s fd=%d: %s\n",
-                        u->name, fd, strerror(-r));
-                close(fd);
-                if (sa->path_based && sa->remove_node)
-                    unlink(sa->address);
-                sa->fd = -1;
-                sa->unit = NULL;
-                continue;
-            }
-
-            fprintf(stderr, "[socket_activation] Listening on %s socket %s (%s, fd=%d)\n",
-                    kind_name(sa), sa->address, u->name, fd);
-            if (sa->path_based && !first_path[0])
-                snprintf(first_path, sizeof(first_path), "%s", sa->address);
-            socket_count++;
-            listening++;
-        }
-
-        if (!listening)
-            continue;
-        if (first_path[0])
-            create_symlinks(u, first_path);
-
-        /* The socket is listening: now run ExecStartPost= (e.g. set-environment). */
-        exec_run_start_post(u);
-    }
+    for (size_t i = 0; i < unit_count; i++)
+        if (units[i].name[0] && units[i].type == UNIT_SOCKET)
+            socket_activation_start_unit(&units[i]);
 
     fprintf(stderr, "[socket_activation] Initialized %zu socket listener(s)\n", socket_count);
     return 0;

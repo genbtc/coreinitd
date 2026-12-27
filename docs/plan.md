@@ -9,7 +9,7 @@ one or a few reviewable PRs, each with tests and a version bump.
 normal and ASan/UBSan suites are clean; coreinitd has run as the author's real `--user` session for a few
 weeks with daily services (gpg-agent, a socket service, a timer).
 
-## Done (0.1 - 0.31)
+## Done (0.1 - 0.32)
 
 - Unit loading (continuation lines, bounded reads, drop-ins), `Environment=`, `%` specifiers, `systemctl set-environment` handled in-daemon.
 - Control socket: start/stop/restart/reload/status/set-environment with deferred replies; graceful shutdown.
@@ -24,14 +24,20 @@ weeks with daily services (gpg-agent, a socket service, a timer).
 - Dependencies and failure handling (0.29): `BindsTo=`, `Requisite=`, `Conflicts=`, `OnFailure=`, `StopWhenUnneeded=`, `RefuseManualStart/Stop=`, `JobTimeoutSec=`, `StartLimitAction=`, `Condition*=`/`Assert*=` (see `condition.c`), a sliding `StartLimitIntervalSec=` window, `RestartPreventExitStatus=`, `SendSIGKILL=`, `SuccessExitStatus=` ranges and signal names.
 - Timers (0.30): `OnCalendar=` (`calendar.c`), `OnActiveSec=`, `OnStartupSec=`, `OnUnitInactiveSec=`, `Persistent=`, `AccuracySec=`, `RandomizedDelaySec=`, `RemainAfterElapse=`.
 - Logging, sandboxing, tracking (0.31): `StandardOutput=journal|syslog` backend (`logging.c`), `StandardInput=tty|data`, namespace/mount/capability sandboxing (`sandbox.c`), cgroup v2 tracking and limits with process-group fallback (`cgroup.c`), `WatchdogSec=`, `Type=dbus`. Left: `StandardInput=fd:name`.
+- Reload and user mode (0.32): `daemon-reload` (in-place unit update, new and removed units), runtime `start`/`stop` of `.socket`/`.timer`, `--user`/`--system` unit search paths, `meson install` rules, always-on warnings for ignored hardening keys, unknown `Condition*=` fails closed, no 64-transaction cap in the job engine.
 - Sockets (0.30): `ListenDatagram=`, `ListenSequentialPacket=`, `ListenFIFO=`, `ListenNetlink=`, IPv6 and bare ports, several listeners per unit, `SocketMode=`, `SocketUser=/SocketGroup=`, `RemoveOnStop=`, `Symlinks=`, `Backlog=`, `KeepAlive=`, `NoDelay=`, `ReusePort=`, `FreeBind=`, `Transparent=`, `PassCredentials=`, `BindIPv6Only=`, `MaxConnectionsPerSource=`.
 - Timers (`OnBootSec=`, `OnUnitActiveSec=`, ...) in the main event loop.
 
-## 0.32 - robustness and usability
+## 0.33 - robustness and CLI
 
 - Heap-based unit, service and socket tables (no compile-time 64-entry caps; instance pool sizing).
-- A `systemctl`-style CLI (`--user` first): `reset-failed`, `list-units`, `cat`, `show`, `daemon-reload`, `is-active`, `enable --now`.
-- Man pages, install rules, sample user units, packaging notes.
+- A `systemctl`-style CLI: `reset-failed`, `list-units`, `cat`, `show`, `is-active`, `enable --now`.
+- Man pages, packaging notes.
+
+## 0.34 - remaining hardening and unit features
+
+- Seccomp (`SystemCallFilter=`, `SystemCallArchitectures=`, `RestrictAddressFamilies=`, `LockPersonality=`), `AmbientCapabilities=`, more `Protect*=` namespaces.
+- `DefaultDependencies=`, `Alias=`, `Also=`, `DefaultInstance=`, sliding `StartLimitIntervalSec=` windows, `StandardInput=fd:NAME`.
 
 ## Working agreements
 

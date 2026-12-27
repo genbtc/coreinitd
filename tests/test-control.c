@@ -15,6 +15,12 @@ const char *socket_activation_first_address(const Unit *unit) {
     return NULL;
 }
 
+int socket_activation_start_unit(Unit *unit) { (void)unit; return 0; }
+int socket_activation_stop_unit(Unit *unit) { (void)unit; return 0; }
+int timerd_start_unit(Unit *unit) { (void)unit; return 0; }
+int timerd_stop_unit(Unit *unit) { (void)unit; return 0; }
+int timerd_is_active(const Unit *unit) { (void)unit; return 0; }
+
 /* service_manager.c expects the daemon's global event loop pointer. */
 sd_event *event = NULL;
 

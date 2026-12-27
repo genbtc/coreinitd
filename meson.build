@@ -1,5 +1,5 @@
 project('coreinitd', 'c',
-  version : '0.31',
+  version : '0.32',
   default_options : ['warning_level=2', 'c_std=gnu11'])
 
 # Single source of truth for the version printed by `coreinitd --version`.
@@ -39,6 +39,7 @@ coreinitd_src = files(
   'src/coreinitd/job.c',
   'src/coreinitd/notify.c',
   'src/coreinitd/enable.c',
+  'src/coreinitd/unit_paths.c',
   'src/coreinitd/control.c',
   'src/coreinitd/timerd.c',
   'src/helpers/parse_sec-to-int.c'
@@ -52,15 +53,20 @@ notify_ready = executable('notify_ready',  'src/helpers/notify_ready.c', depende
 executable('sandbox_launch','src/helpers/sandbox_launch.c')
 executable('example-daemon','src/helpers/example-daemon.c', 
   install: true,
-  install_dir: '/usr/bin')
+  install_dir: get_option('libexecdir') / 'coreinitd')
 
 #Main coreinitd
 coreinitd = executable('coreinitd', coreinitd_src,
   dependencies: libsd,
   install: true,
-  install_dir: '/sbin',
+  install_dir: get_option('bindir'),
   override_options: ['b_lto=true'])
 
+
+# Sample configuration and units (documentation, not enabled by default)
+install_data('etc/coreinitd.conf', install_dir: get_option('datadir') / 'doc' / 'coreinitd' / 'examples')
+install_subdir('etc/units', install_dir: get_option('datadir') / 'doc' / 'coreinitd' / 'examples')
+install_subdir('systemd-user', install_dir: get_option('datadir') / 'doc' / 'coreinitd' / 'examples')
 
 # Unit and smoke tests available through `meson test`.
 parse_sec_test = executable('test-parse-sec',
@@ -365,6 +371,24 @@ test('dbus',
   depends: coreinitd)
 test('cgroup',
   find_program('tests/test-cgroup.sh'),
+  env: {'COREINITD_BIN': coreinitd.full_path()},
+  workdir: meson.project_source_root(),
+  timeout: 60,
+  depends: coreinitd)
+test('warnings',
+  find_program('tests/test-warnings.sh'),
+  env: {'COREINITD_BIN': coreinitd.full_path()},
+  workdir: meson.project_source_root(),
+  timeout: 60,
+  depends: coreinitd)
+test('reload',
+  find_program('tests/test-reload.sh'),
+  env: {'COREINITD_BIN': coreinitd.full_path()},
+  workdir: meson.project_source_root(),
+  timeout: 60,
+  depends: coreinitd)
+test('user-mode',
+  find_program('tests/test-user-mode.sh'),
   env: {'COREINITD_BIN': coreinitd.full_path()},
   workdir: meson.project_source_root(),
   timeout: 60,

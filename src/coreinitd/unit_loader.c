@@ -695,13 +695,14 @@ int load_unit(const char *path, Unit *out) {
         char *key = trim(trimmed);
         char *val = trim(eq + 1);
 
-        if (coreinitd_verbose()) {
+        if (coreinitd_verbose() || (section == UNIT_SECTION_SERVICE && unit_verb_is_security(key))) {
             char note[320];
             if (unit_verb_classify(section, key, note, sizeof(note)) != VERB_CLASS_OK) {
                 int known = section != UNIT_SECTION_NONE && section != UNIT_SECTION_UNKNOWN;
-                fprintf(stderr, "[unit_loader] WARNING %s:%d: %s%s%s%s= %s\n",
+                fprintf(stderr, "[unit_loader] WARNING %s:%d: %s%s%s%s= %s%s\n",
                         path, first_line, known ? "[" : "", known ? unit_section_name(section) : "",
-                        known ? "] " : "", key, note);
+                        known ? "] " : "", key, note,
+                        unit_verb_is_security(key) ? " (the service runs WITHOUT this restriction)" : "");
             }
         }
 

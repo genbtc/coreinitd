@@ -75,7 +75,7 @@ static const VerbInfo verbs[] = {
     IMPL(SEC_SERVICE, "Type", "simple, exec, oneshot, idle, forking, notify, dbus (needs BusName=; without it falls back to simple)"),
     IMPL(SEC_SERVICE, "BusName", "Type=dbus is ready once the name is owned (system bus as root, user bus otherwise)"),
     PARSED(SEC_SERVICE, "NotifyAccess", "none|main|all: who may send sd_notify messages for Type=notify (default main)"),
-    PARSED(SEC_SERVICE, "Slice", "TODO: cgroups"),
+    PARSED(SEC_SERVICE, "Slice", "all services share coreinitd.slice; per-slice limits are not implemented"),
     PARSED(SEC_SERVICE, "AmbientCapabilities", "TODO: sandboxing"),
     PARSED(SEC_SERVICE, "MemoryDenyWriteExecute", "TODO: sandboxing"),
     IMPL(SEC_SERVICE, "NoNewPrivileges", "prctl(PR_SET_NO_NEW_PRIVS)"),
@@ -134,6 +134,26 @@ static const VerbInfo verbs[] = {
     IMPL(SEC_SERVICE, "MemoryHigh", "cgroup v2 memory.high"),
     IMPL(SEC_SERVICE, "CPUWeight", "cgroup v2 cpu.weight"),
     IMPL(SEC_SERVICE, "TasksMax", "cgroup v2 pids.max"),
+    TODO(SEC_SERVICE, "SystemCallFilter", "TODO: seccomp"),
+    TODO(SEC_SERVICE, "RestrictAddressFamilies", "TODO: seccomp"),
+    TODO(SEC_SERVICE, "RestrictNamespaces", "TODO: seccomp"),
+    TODO(SEC_SERVICE, "LockPersonality", "TODO: seccomp"),
+    TODO(SEC_SERVICE, "RestrictSUIDSGID", "TODO: seccomp"),
+    TODO(SEC_SERVICE, "RestrictRealtime", "TODO: seccomp"),
+    TODO(SEC_SERVICE, "ProtectKernelModules", "TODO: sandboxing"),
+    TODO(SEC_SERVICE, "ProtectKernelLogs", "TODO: sandboxing"),
+    TODO(SEC_SERVICE, "ProtectClock", "TODO: sandboxing"),
+    TODO(SEC_SERVICE, "ProtectHostname", "TODO: sandboxing"),
+    TODO(SEC_SERVICE, "ProtectProc", "TODO: sandboxing"),
+    TODO(SEC_SERVICE, "ProcSubset", "TODO: sandboxing"),
+    TODO(SEC_SERVICE, "PrivateUsers", "TODO: sandboxing"),
+    TODO(SEC_SERVICE, "PrivateMounts", "TODO: sandboxing"),
+    TODO(SEC_SERVICE, "NoExecPaths", "TODO: sandboxing"),
+    TODO(SEC_SERVICE, "ExecPaths", "TODO: sandboxing"),
+    TODO(SEC_SERVICE, "SecureBits", "TODO: sandboxing"),
+    TODO(SEC_SERVICE, "DynamicUser", "TODO: sandboxing"),
+    TODO(SEC_SERVICE, "SELinuxContext", "TODO: LSM"),
+    TODO(SEC_SERVICE, "AppArmorProfile", "TODO: LSM"),
     IMPL(SEC_SERVICE, "OOMScoreAdjust", "-1000..1000"),
     IMPL(SEC_SERVICE, "SendSIGKILL", "no: never escalate to SIGKILL after the stop timeout"),
     IMPL(SEC_SERVICE, "ExecCondition", "exit 1-254 skips the start without failing, 255 or a signal fails it"),
@@ -227,6 +247,22 @@ static const VerbInfo *lookup_any_section(const char *key) {
             return &verbs[i];
     }
     return NULL;
+}
+
+/* Keys whose job is to restrict the service. When one of them is ignored the unit runs with more
+ * privilege than its author intended, so the loader always says so (not only with --verbose). */
+int unit_verb_is_security(const char *key) {
+    static const char *const keys[] = {
+        "AmbientCapabilities", "MemoryDenyWriteExecute", "SystemCallArchitectures", "SystemCallFilter",
+        "RestrictAddressFamilies", "RestrictNamespaces", "LockPersonality", "RestrictSUIDSGID",
+        "RestrictRealtime", "ProtectKernelModules", "ProtectKernelLogs", "ProtectClock", "ProtectHostname",
+        "ProtectProc", "ProcSubset", "PrivateUsers", "PrivateMounts", "NoExecPaths", "ExecPaths",
+        "SecureBits", "DynamicUser", "SELinuxContext", "AppArmorProfile", NULL
+    };
+    for (size_t i = 0; key && keys[i]; i++)
+        if (strcasecmp(key, keys[i]) == 0)
+            return 1;
+    return 0;
 }
 
 VerbClass unit_verb_classify(UnitSection section, const char *key, char *msg, size_t msg_len) {

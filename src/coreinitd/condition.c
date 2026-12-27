@@ -275,8 +275,8 @@ int condition_check_one(const char *name, const char *value) {
     if (strcasecmp(name, "ACPower") == 0)
         return ac_power_matches(value);
 
-    fprintf(stderr, "[condition] %s= is not implemented; assuming it holds\n", name);
-    return 1;
+    fprintf(stderr, "[condition] %s= is not implemented; treating it as false\n", name);
+    return 0;
 }
 
 int condition_list_holds(const UnitStringList *list, const char *kind, char *why, size_t why_len) {
