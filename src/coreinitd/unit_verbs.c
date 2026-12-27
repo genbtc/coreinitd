@@ -75,7 +75,7 @@ static const VerbInfo verbs[] = {
     IMPL(SEC_SERVICE, "Type", "simple, exec, oneshot, idle, forking, notify, dbus (needs BusName=; without it falls back to simple)"),
     IMPL(SEC_SERVICE, "BusName", "Type=dbus is ready once the name is owned (system bus as root, user bus otherwise)"),
     PARSED(SEC_SERVICE, "NotifyAccess", "none|main|all: who may send sd_notify messages for Type=notify (default main)"),
-    PARSED(SEC_SERVICE, "Slice", "TODO: cgroups"),
+    PARSED(SEC_SERVICE, "Slice", "all services share coreinitd.slice; per-slice limits are not implemented"),
     PARSED(SEC_SERVICE, "AmbientCapabilities", "TODO: sandboxing"),
     PARSED(SEC_SERVICE, "MemoryDenyWriteExecute", "TODO: sandboxing"),
     IMPL(SEC_SERVICE, "NoNewPrivileges", "prctl(PR_SET_NO_NEW_PRIVS)"),

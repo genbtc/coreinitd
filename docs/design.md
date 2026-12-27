@@ -38,6 +38,7 @@ follows after `TimeoutStopSec=`. `SIGCHLD` is reaped on the event loop.
 | `sandbox.c` | Namespaces, mounts and capability bounding set applied in the child before exec. |
 | `logging.c` | `journal`/`syslog` capture: per-unit pipes, line splitting, log files, syslog datagrams. |
 | `cgroup.c` | cgroup v2 per-service groups, limits and kill; no-op without cgroup v2. |
+| `unit_paths.c` | Unit search path for `--user` / `--system` and the per-user config file. |
 | `condition.c` | `Condition*=` / `Assert*=` evaluation (`|` triggers, `!` negation). |
 | `spawn_env.c` | `Environment=` and `%` specifier expansion, stdio wiring (`StandardInput/Output/Error=`) and the launch context applied in the forked child (`User=`/`Group=`, `WorkingDirectory=`, `EnvironmentFile=`, limits, `*Directory=`). |
 | `exec_hooks.c` | Exec* command runner (`ExecStartPre/Post`, `ExecStop`, `ExecStopPost`, `ExecReload`: prefixes, timeouts, `$MAINPID` etc., direct exec vs `/bin/sh -c`) and the in-daemon `systemctl set-environment` handling (manager environment). |
@@ -65,7 +66,7 @@ engine; control-socket `start|stop|restart|reload` keep the connection open unti
 
 Readiness by `Type=`: `simple`/`idle` ready right after the fork; `exec` after a successful
 `execve` (CLOEXEC pipe); `oneshot` when the process exits 0 (`RemainAfterExit=` keeps it "active
-(exited)"). `forking` is ready once the parent exited 0 and the daemon's PID is known (`PIDFile=`, else a process in the service's group); coreinitd sets `PR_SET_CHILD_SUBREAPER` so the daemon's exit arrives as SIGCHLD, with a 500 ms `kill(pid,0)` poll for daemons that are not its children. `notify` is ready on `READY=1` received on the manager's single abstract datagram socket (`notify.c`; sender PID from `SCM_CREDENTIALS`, checked against `NotifyAccess=`). `dbus` is not implemented and behaves like `simple`.
+(exited)"). `forking` is ready once the parent exited 0 and the daemon's PID is known (`PIDFile=`, else a process in the service's group); coreinitd sets `PR_SET_CHILD_SUBREAPER` so the daemon's exit arrives as SIGCHLD, with a 500 ms `kill(pid,0)` poll for daemons that are not its children. `notify` is ready on `READY=1` received on the manager's single abstract datagram socket (`notify.c`; sender PID from `SCM_CREDENTIALS`, checked against `NotifyAccess=`). `dbus` is ready once `BusName=` is owned on the bus (system bus as root, user bus otherwise; `dbus_wait_for_name` in `service_manager.c`).
 
 ## Manager environment
 
@@ -92,3 +93,13 @@ children inherit). `coreinitd set-environment` does the same through the control
 | `src/helpers/` | Small helper programs (`listen_fds`, `notify_ready`, `example-daemon`, ...). |
 | `tests/` | C unit tests and shell end-to-end tests (`meson test`). |
 | `docs/` | This file, `plan.md` (roadmap), and design notes for individual features. |
+
+## Unit registry and reload (0.32)
+
+`main.c` owns one `Unit` array: slots `[0, 64)` hold units loaded from files and slots `[64, 192)` hold
+template instances. Every other module keeps `Unit *` pointers into it, so a unit never moves.
+`daemon-reload` (`reload_units`) scans the unit directories into a scratch array and reconciles by file
+name: a changed unit is overwritten in place, a new one takes a free slot, a removed one is cleared unless
+its service still runs. Sockets and timers are stopped and started through `socket_activation_stop_unit` /
+`socket_activation_start_unit` and `timerd_stop_unit` / `timerd_start_unit`, the same calls the control
+socket uses for `start`/`stop` of those unit types.

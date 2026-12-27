@@ -16,6 +16,7 @@
 #include "enable.h"
 #include "dependency.h"
 #include "config.h"
+#include "unit_paths.h"
 
 #ifndef PROJECT_VERSION
 #define PROJECT_VERSION "unknown"
@@ -45,6 +46,7 @@ typedef struct {
     int no_timers;
     int run_for_sec;
     int timer_fires;
+    UnitMode mode;          /* --user / --system: search path instead of the configured unit_dir */
 } CoreinitdCliOptions;
 
 #include "service_manager.h"
@@ -106,6 +108,9 @@ static void print_help(const char *argv0) {
     printf("  -V, --version              Show version and exit\n");
     printf("  -c, --config PATH          Read config from PATH (default: %s or COREINITD_CONFIG)\n", COREINITD_DEFAULT_CONFIG_PATH);
     printf("  -u, --unit-dir DIR         Override the configured unit directory\n");
+    printf("      --user                 Per-user manager: search $XDG_CONFIG_HOME/coreinitd/user, .../systemd/user,\n");
+    printf("                             /etc/coreinitd/user, /etc/systemd/user, /usr/lib/coreinitd/user (first match wins)\n");
+    printf("      --system               System manager: search /etc/coreinitd/system, /usr/lib/coreinitd/system\n");
     printf("      --target NAME          Start only NAME (e.g. default.target) and what it pulls in;\n");
     printf("                             without it every unit is started (unless a default.target file exists)\n");
     printf("      --drop-in DIR          Load extra unit snippets from DIR after the main unit dir\n");
@@ -125,11 +130,12 @@ static void print_help(const char *argv0) {
     printf("                             (default: $COREINITD_SOCKET, $XDG_RUNTIME_DIR/coreinitd/control.sock,\n");
     printf("                              /run/coreinitd/control.sock for root)\n\n");
     printf("Commands (talk to the running daemon; exit code 3 = not active / daemon not running):\n");
-    printf("  start UNIT                 Start a service\n");
+    printf("  start UNIT                 Start a service (or open a socket / schedule a timer)\n");
     printf("  stop UNIT                  Stop a service (SIGTERM, then SIGKILL after TimeoutStopSec=)\n");
     printf("  restart UNIT               Stop and start a service\n");
     printf("  reload UNIT                Run the service's ExecReload= commands\n");
     printf("  status [UNIT]              Show one unit, or a table of all units\n");
+    printf("  daemon-reload              Re-read the unit files (changed units are updated in place)\n");
     printf("  set-environment VAR=VALUE...   Set variables in the manager environment\n");
     printf("  unset-environment VAR...       Remove variables from the manager environment\n");
     printf("  show-environment               Print the manager environment\n\n");
@@ -137,7 +143,7 @@ static void print_help(const char *argv0) {
     printf("  cat UNIT, verify UNIT, reload,\n");
     printf("  daemon --foreground, --log-level LEVEL, --pid-file PATH, --state-dir DIR,\n");
     printf("  timer trigger UNIT, timer list, socket list, socket fdinfo UNIT,\n");
-    printf("  --user/--system, --root DIR, --set KEY=VALUE, --drop-in DIR, --dry-run.\n");
+    printf("  --root DIR, --set KEY=VALUE, --dry-run.\n");
 }
 
 static void print_version(void) {
@@ -212,6 +218,10 @@ static int parse_cli(int argc, char **argv, CoreinitdCliOptions *opts) {
             opts->list_verbs = 1;
         } else if (strcmp(arg, "-v") == 0 || strcmp(arg, "--verbose") == 0) {
             opts->verbose = 1;
+        } else if (strcmp(arg, "--user") == 0) {
+            opts->mode = UNIT_MODE_USER;
+        } else if (strcmp(arg, "--system") == 0) {
+            opts->mode = UNIT_MODE_SYSTEM;
         } else if (strcmp(arg, "--no-services") == 0) {
             opts->no_services = 1;
         } else if (strcmp(arg, "--no-sockets") == 0) {
@@ -393,11 +403,15 @@ static int schedule_run_for_timeout(int seconds) {
 }
 
 /* The unit set being filled by the scan functions below (the live table, or a scratch copy for reload). */
+static char search_dirs[UNIT_DIRS_MAX][UNIT_PATH_MAX];
+static size_t search_count = 0;
 static Unit *scan_units = NULL;
 static size_t scan_count = 0;
 
-static int load_units_from_dir(const char *dir, const char *label) {
+static int load_units_from_dir(const char *dir, const char *label, int search_path) {
     DIR *d = opendir(dir);
+    if (!d && search_path && errno == ENOENT)
+        return 0;                                     /* an optional search-path directory */
     if (!d) {
         fprintf(stderr, "[coreinitd] Failed to open %s unit directory %s: %s\n",
                 label, dir, strerror(errno));
@@ -420,6 +434,18 @@ static int load_units_from_dir(const char *dir, const char *label) {
         if (scan_count >= config.max_units) {
             fprintf(stderr, "[coreinitd] Unit limit reached (%zu)\n", config.max_units);
             break;
+        }
+
+        /* In a search path the first directory with a unit of this name wins. */
+        int shadowed = 0;
+        for (size_t k = 0; search_path && k < scan_count; k++) {
+            const char *sl = strrchr(scan_units[k].name, '/');
+            if (strcmp(sl ? sl + 1 : scan_units[k].name, ent->d_name) == 0)
+                shadowed = 1;
+        }
+        if (shadowed) {
+            fprintf(stderr, "[coreinitd] %s in %s is shadowed by an earlier directory\n", ent->d_name, dir);
+            continue;
         }
 
         char path[512];
@@ -534,7 +560,8 @@ static void load_dependency_dir(Unit *u, const char *dir, int strong) {
 static void load_dependency_dirs(const char *drop_in_dir) {
     for (size_t i = 0; i < scan_count; i++) {
         for (int strong = 0; strong < 2; strong++) {
-            load_dependency_dir(&scan_units[i], config.unit_dir, strong);
+            for (size_t k = 0; k < search_count; k++)
+                load_dependency_dir(&scan_units[i], search_dirs[k], strong);
             if (drop_in_dir && drop_in_dir[0])
                 load_dependency_dir(&scan_units[i], drop_in_dir, strong);
         }
@@ -546,9 +573,10 @@ static int load_all_units_into(Unit *dest, size_t *count, const char *drop_in_di
     scan_count = 0;
 
     int rc = 0;
-    if (load_units_from_dir(config.unit_dir, "main") < 0)
-        rc = -1;
-    else if (drop_in_dir && drop_in_dir[0] && load_units_from_dir(drop_in_dir, "drop-in") < 0)
+    for (size_t k = 0; k < search_count && rc == 0; k++)
+        if (load_units_from_dir(search_dirs[k], "main", search_count > 1) < 0)
+            rc = -1;
+    if (rc == 0 && drop_in_dir && drop_in_dir[0] && load_units_from_dir(drop_in_dir, "drop-in", 0) < 0)
         rc = -1;
 
     if (rc == 0) {
@@ -709,6 +737,34 @@ static int reload_units(char *msg, size_t len) {
     return 0;
 }
 
+/* Load the config (the per-user file in --user mode, if there is one) and work out the unit search path. */
+static int setup_config_and_dirs(const CoreinitdCliOptions *cli) {
+    char user_conf[UNIT_PATH_MAX];
+    const char *config_path = cli->config_path;
+    if (!config_path && !getenv("COREINITD_CONFIG") && cli->mode == UNIT_MODE_USER) {
+        if (unit_paths_user_config(user_conf, sizeof(user_conf)))
+            config_path = user_conf;
+        else {
+            coreinitd_config_defaults(&config);      /* no ./etc/coreinitd.conf for a per-user manager */
+            config_path = NULL;
+        }
+        if (config_path && coreinitd_config_load(config_path, &config) < 0)
+            return -1;
+    } else if (!config_path && cli->mode == UNIT_MODE_SYSTEM && !getenv("COREINITD_CONFIG") &&
+               access("/etc/coreinitd/coreinitd.conf", R_OK) == 0) {
+        if (coreinitd_config_load("/etc/coreinitd/coreinitd.conf", &config) < 0)
+            return -1;
+    } else if (!config_path && cli->mode != UNIT_MODE_CONFIG && !getenv("COREINITD_CONFIG")) {
+        coreinitd_config_defaults(&config);
+    } else if (coreinitd_config_load(config_path ? config_path : coreinitd_config_path(), &config) < 0) {
+        return -1;
+    }
+    search_count = unit_paths_build(cli->mode, cli->unit_dir_override, config.unit_dir, search_dirs, UNIT_DIRS_MAX);
+    if (search_count > 0)
+        snprintf(config.unit_dir, sizeof(config.unit_dir), "%s", search_dirs[0]);
+    return 0;
+}
+
 // ─────────────────
 // Main Entry Point
 // ─────────────────
@@ -724,12 +780,21 @@ int main(int argc, char **argv) {
 
     if (cli.cmd_argc > 0 && enable_is_verb(cli.cmd_argv[0])) {
         /* Offline verbs: they edit the unit directory, no daemon needed. */
-        const char *config_path = cli.config_path ? cli.config_path : coreinitd_config_path();
-        if (coreinitd_config_load(config_path, &config) < 0)
+        if (setup_config_and_dirs(&cli) < 0)
             return 1;
-        if (cli.unit_dir_override)
-            snprintf(config.unit_dir, sizeof(config.unit_dir), "%s", cli.unit_dir_override);
-        return enable_command(config.unit_dir, cli.cmd_argc, cli.cmd_argv);
+        /* write the links next to the first named unit file, else into the first directory */
+        const char *dir = search_dirs[0];
+        for (int i = 1; i < cli.cmd_argc; i++) {
+            char file[300];
+            const char *a = cli.cmd_argv[i];
+            snprintf(file, sizeof(file), "%s%s", a, strrchr(a, '.') ? "" : ".service");
+            const char *found = unit_paths_find(search_dirs, search_count, file);
+            if (found) {
+                dir = found;
+                break;
+            }
+        }
+        return enable_command(dir, cli.cmd_argc, cli.cmd_argv);
     }
 
     if (cli.cmd_argc > 0)
@@ -739,14 +804,13 @@ int main(int argc, char **argv) {
 
     fprintf(stderr, "[coreinitd-main] Starting...\n");
 
-    const char *config_path = cli.config_path ? cli.config_path : coreinitd_config_path();
-    if (coreinitd_config_load(config_path, &config) < 0)
+    if (setup_config_and_dirs(&cli) < 0)
         return 1;
-    if (cli.unit_dir_override)
-        snprintf(config.unit_dir, sizeof(config.unit_dir), "%s", cli.unit_dir_override);
     coreinitd_config_set_active(&config);
     fprintf(stderr, "[coreinitd-main] Config: UNIT_DIR=%s MAX_UNITS=%zu MAX_SERVICES=%zu MAX_SOCKETS=%zu\n",
             config.unit_dir, config.max_units, config.max_services, config.max_sockets);
+    for (size_t k = 1; k < search_count; k++)
+        fprintf(stderr, "[coreinitd-main] Also searching %s\n", search_dirs[k]);
 
     // Parses and loads .service, .socket, .timer files
     if (load_all_units(cli.drop_in_dir, cli.boot_target) < 0)
